@@ -7484,7 +7484,8 @@ static UINT ITERATE_RemoveExistingProducts( MSIRECORD *rec, LPVOID param )
     MSIPACKAGE *package = param;
     const WCHAR *property = MSI_RecordGetString( rec, 7 );
     int attrs = MSI_RecordGetInteger( rec, 5 );
-    UINT len = ARRAY_SIZE( L"msiexec /qn /i %s REMOVE=%s" );
+    static const WCHAR command[] = L"msiexec /qn /i %s REMOVE=%s UPGRADINGPRODUCTCODE=%s";
+    UINT len = ARRAY_SIZE( command );
     WCHAR *product, *features, *cmd;
     STARTUPINFOW si;
     PROCESS_INFORMATION info;
@@ -7495,7 +7496,7 @@ static UINT ITERATE_RemoveExistingProducts( MSIRECORD *rec, LPVOID param )
 
     deformat_string( package, MSI_RecordGetString( rec, 6 ), &features );
 
-    len += lstrlenW( product );
+    len += lstrlenW( product ) + lstrlenW( package->ProductCode );
     if (features)
         len += lstrlenW( features );
     else
@@ -7507,7 +7508,7 @@ static UINT ITERATE_RemoveExistingProducts( MSIRECORD *rec, LPVOID param )
         free( features );
         return ERROR_OUTOFMEMORY;
     }
-    swprintf( cmd, len, L"msiexec /qn /i %s REMOVE=%s", product, features ? features : L"ALL" );
+    swprintf( cmd, len, command, product, features ? features : L"ALL", package->ProductCode );
     free( product );
     free( features );
 
