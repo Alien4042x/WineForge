@@ -35,7 +35,6 @@ WINE_DEFAULT_DEBUG_CHANNEL(event);
 static const char *dbgstr_event(int type)
 {
     static const char * const event_names[] = {
-        "APP_DEACTIVATED",
         "APP_QUIT_REQUESTED",
         "CLIENT_SURFACE_PRESENTED", /* CW HACK 22435 */
         "DISPLAYS_CHANGED",
@@ -61,8 +60,6 @@ static const char *dbgstr_event(int type)
         "WINDOW_DRAG_BEGIN",
         "WINDOW_DRAG_END",
         "WINDOW_FRAME_CHANGED",
-        "WINDOW_GOT_FOCUS",
-        "WINDOW_LOST_FOCUS",
         "WINDOW_RESIZE_ENDED",
         "WINDOW_RESTORE_REQUESTED",
     };
@@ -107,7 +104,6 @@ static macdrv_event_mask get_event_mask(DWORD mask)
 
     if (mask & QS_POSTMESSAGE)
     {
-        event_mask |= event_mask_for_type(APP_DEACTIVATED);
         event_mask |= event_mask_for_type(APP_QUIT_REQUESTED);
         event_mask |= event_mask_for_type(CLIENT_SURFACE_PRESENTED); /* CW HACK 22435 */
         event_mask |= event_mask_for_type(DISPLAYS_CHANGED);
@@ -116,8 +112,6 @@ static macdrv_event_mask get_event_mask(DWORD mask)
         event_mask |= event_mask_for_type(STATUS_ITEM_MOUSE_MOVE);
         event_mask |= event_mask_for_type(WINDOW_DID_UNMINIMIZE);
         event_mask |= event_mask_for_type(WINDOW_FRAME_CHANGED);
-        event_mask |= event_mask_for_type(WINDOW_GOT_FOCUS);
-        event_mask |= event_mask_for_type(WINDOW_LOST_FOCUS);
     }
 
     if (mask & QS_SENDMESSAGE)
@@ -316,9 +310,6 @@ void macdrv_handle_event(const macdrv_event *event)
 
     switch (event->type)
     {
-    case APP_DEACTIVATED:
-        macdrv_app_deactivated();
-        break;
     case APP_QUIT_REQUESTED:
         macdrv_app_quit_requested(event);
         break;
@@ -385,12 +376,6 @@ void macdrv_handle_event(const macdrv_event *event)
         break;
     case WINDOW_FRAME_CHANGED:
         macdrv_window_frame_changed(hwnd, event);
-        break;
-    case WINDOW_GOT_FOCUS:
-        macdrv_window_got_focus(hwnd, event);
-        break;
-    case WINDOW_LOST_FOCUS:
-        macdrv_window_lost_focus(hwnd, event);
         break;
     case WINDOW_RESIZE_ENDED:
         macdrv_window_resize_ended(hwnd);

@@ -275,9 +275,8 @@ extern void macdrv_handle_event(const macdrv_event *event);
 
 extern void macdrv_window_close_requested(HWND hwnd);
 extern void macdrv_window_frame_changed(HWND hwnd, const macdrv_event *event);
-extern void macdrv_window_got_focus(HWND hwnd, const macdrv_event *event);
-extern void macdrv_window_lost_focus(HWND hwnd, const macdrv_event *event);
-extern void macdrv_app_deactivated(void);
+extern bool macdrv_window_got_focus(HWND hwnd);
+extern void macdrv_window_lost_focus(HWND hwnd);
 extern void macdrv_app_quit_requested(const macdrv_event *event);
 extern void macdrv_window_maximize_requested(HWND hwnd);
 extern void macdrv_window_minimize_requested(HWND hwnd);
@@ -333,6 +332,11 @@ extern struct format_entry *get_format_entries(CFTypeRef pasteboard, UINT *entri
 static inline LRESULT send_message(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
 {
     return NtUserMessageCall(hwnd, msg, wparam, lparam, NULL, NtUserSendMessage, FALSE);
+}
+
+static inline LRESULT send_notify_message(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
+{
+    return NtUserMessageCall(hwnd, msg, wparam, lparam, NULL, NtUserSendNotifyMessage, FALSE);
 }
 
 static inline LRESULT send_message_timeout(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam,

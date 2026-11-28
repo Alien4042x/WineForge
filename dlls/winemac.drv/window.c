@@ -1983,20 +1983,24 @@ void macdrv_window_frame_changed(HWND hwnd, const macdrv_event *event)
 
 /***********************************************************************
  *              macdrv_window_got_focus
- *
- * Handler for WINDOW_GOT_FOCUS events.
  */
-void macdrv_window_got_focus(HWND hwnd, const macdrv_event *event)
+bool macdrv_window_got_focus(HWND hwnd)
 {
     unsigned int style = NtUserGetWindowLongW(hwnd, GWL_STYLE);
 
-    if (!hwnd) return;
+    if (!hwnd) return false;
 
-    TRACE("win %p/%p serial %lu enabled %d visible %d style %08x focus %p active %p fg %p\n",
-          hwnd, event->window, event->window_got_focus.serial, NtUserIsWindowEnabled(hwnd),
-          NtUserIsWindowVisible(hwnd), style, get_focus(), get_active_window(GetCurrentThreadId()), NtUserGetForegroundWindow());
+    TRACE("win %p enabled %d visible %d style %08x fg %p\n",
+          hwnd, NtUserIsWindowEnabled(hwnd), NtUserIsWindowVisible(hwnd), style,
+          NtUserGetForegroundWindow());
 
-    if (can_window_become_foreground(hwnd) && !(style & WS_MINIMIZE))
+    if (!can_window_become_foreground(hwnd))
+    {
+        TRACE("win %p rejecting focus\n", hwnd);
+        return false;
+    }
+
+    if (!(style & WS_MINIMIZE))
     {
         TRACE("setting foreground window to %p\n", hwnd);
         if (NtUserSetForegroundWindowInternal(hwnd) &&
@@ -2009,50 +2013,30 @@ void macdrv_window_got_focus(HWND hwnd, const macdrv_event *event)
             NtUserPostMessage(hwnd, WM_PAINT, 0, 0);
             TRACE("redrew EA App window %p after focus return\n", hwnd);
         }
-        return;
     }
 
-    TRACE("win %p/%p rejecting focus\n", hwnd, event->window);
-    macdrv_window_rejected_focus(event);
+    return true;
 }
 
 
 /***********************************************************************
  *              macdrv_window_lost_focus
- *
- * Handler for WINDOW_LOST_FOCUS events.
  */
-void macdrv_window_lost_focus(HWND hwnd, const macdrv_event *event)
+void macdrv_window_lost_focus(HWND hwnd)
 {
+    HWND foreground = NtUserGetForegroundWindow();
+    unsigned int style = NtUserGetWindowLongW(hwnd, GWL_STYLE);
+
     if (!hwnd) return;
 
-    TRACE("win %p/%p fg %p\n", hwnd, event->window, NtUserGetForegroundWindow());
+    TRACE("win %p style %08x fg %p\n", hwnd, style, foreground);
 
-    /* WineForge-Internal: launcher-compat/ea-app-focus-return-redraw-v1. */
     if (NtUserGetAncestor(hwnd, GA_ROOT) == hwnd && is_ea_desktop_process())
         InterlockedExchange(&ea_app_redraw_pending, TRUE);
 
-    if (hwnd == NtUserGetForegroundWindow())
+    if (hwnd == foreground && (style & (WS_VISIBLE | WS_MINIMIZE)) == WS_VISIBLE)
     {
-        send_message(hwnd, WM_CANCELMODE, 0, 0);
-        if (hwnd == NtUserGetForegroundWindow())
-            NtUserSetForegroundWindowInternal(NtUserGetDesktopWindow());
-    }
-}
-
-
-/***********************************************************************
- *              macdrv_app_deactivated
- *
- * Handler for APP_DEACTIVATED events.
- */
-void macdrv_app_deactivated(void)
-{
-    NtUserClipCursor(NULL);
-
-    if (get_active_window(GetCurrentThreadId()) == NtUserGetForegroundWindow())
-    {
-        TRACE("setting fg to desktop\n");
+        send_notify_message(hwnd, WM_CANCELMODE, 0, 0);
         NtUserSetForegroundWindowInternal(NtUserGetDesktopWindow());
     }
 }

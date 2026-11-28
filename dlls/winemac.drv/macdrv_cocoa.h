@@ -191,7 +191,6 @@ static inline CGPoint cgpoint_win_from_mac(CGPoint point)
 }
 
 extern int macdrv_start_cocoa_app(unsigned long long tickcount);
-extern void macdrv_window_rejected_focus(const struct macdrv_event *event);
 extern void macdrv_beep(void);
 extern void macdrv_set_application_icon(CFArrayRef images);
 extern void macdrv_quit_reply(int reply);
@@ -256,7 +255,6 @@ extern void macdrv_free_monitors(struct macdrv_monitor* monitors, int monitor_co
 
 /* event */
 enum {
-    APP_DEACTIVATED,
     APP_QUIT_REQUESTED,
     CLIENT_SURFACE_PRESENTED, /* CW HACK 22435 */
     DISPLAYS_CHANGED,
@@ -282,8 +280,6 @@ enum {
     WINDOW_DRAG_BEGIN,
     WINDOW_DRAG_END,
     WINDOW_FRAME_CHANGED,
-    WINDOW_GOT_FOCUS,
-    WINDOW_LOST_FOCUS,
     WINDOW_RESIZE_ENDED,
     WINDOW_RESTORE_REQUESTED,
     NUM_EVENT_TYPES
@@ -376,10 +372,6 @@ typedef struct macdrv_event {
             bool    in_resize;
             bool    skip_size_move_loop;
         }                                           window_frame_changed;
-        struct {
-            unsigned long   serial;
-            void           *tried_windows;
-        }                                           window_got_focus;
         struct {
             bool    keep_frame;
             CGRect  frame;

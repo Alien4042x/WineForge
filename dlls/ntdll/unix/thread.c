@@ -542,7 +542,7 @@ static NTSTATUS context_to_server( struct context_data *to, USHORT to_machine, c
             to->ctl.arm_regs.sp   = from->Sp;
             to->ctl.arm_regs.lr   = from->Lr;
             to->ctl.arm_regs.pc   = from->Pc;
-            to->ctl.arm_regs.cpsr = from->Cpsr & cpsr_user_mask;
+            to->ctl.arm_regs.cpsr = from->Cpsr;
         }
         if (flags & CONTEXT_ARM_INTEGER)
         {
@@ -1163,7 +1163,10 @@ static SIZE_T get_machine_context_size( USHORT machine )
 {
     switch (machine)
     {
-    case IMAGE_FILE_MACHINE_I386:  return sizeof(I386_CONTEXT);
+    case IMAGE_FILE_MACHINE_I386:
+        if (!user_shared_data->XState.EnabledFeatures) return sizeof(I386_CONTEXT);
+        return sizeof(I386_CONTEXT) + 32 /* sizeof(CONTEXT_EX) */ + 63 +
+            user_shared_data->XState.Size - sizeof(XSAVE_FORMAT);
     case IMAGE_FILE_MACHINE_ARMNT: return sizeof(ARM_CONTEXT);
     case IMAGE_FILE_MACHINE_AMD64: return sizeof(AMD64_CONTEXT);
     case IMAGE_FILE_MACHINE_ARM64: return sizeof(ARM64_NT_CONTEXT);
@@ -1233,11 +1236,27 @@ NTSTATUS init_thread_stack( TEB *teb, ULONG_PTR limit, SIZE_T reserve_size, SIZE
         wow_teb->Tib.StackBase = PtrToUlong( stack.StackBase );
         wow_teb->Tib.StackLimit = PtrToUlong( stack.StackLimit );
         wow_teb->DeallocationStack = PtrToUlong( stack.DeallocationStack );
-        return STATUS_SUCCESS;
 #else
         wow_teb->Tib.StackBase = wow_teb->TlsSlots[WOW64_TLS_CPURESERVED] = PtrToUlong( cpu );
         wow_teb->Tib.StackLimit = PtrToUlong( stack.StackLimit );
         wow_teb->DeallocationStack = PtrToUlong( stack.DeallocationStack );
+#endif
+
+        if (main_image_info.Machine == IMAGE_FILE_MACHINE_I386 && user_shared_data->XState.EnabledFeatures)
+        {
+            I386_CONTEXT *ctx = (I386_CONTEXT *)(cpu + 1);
+            CONTEXT_EX *xctx = (CONTEXT_EX *)(ctx + 1);
+            XSAVE_AREA_HEADER *xs = (XSAVE_AREA_HEADER *)(((ULONG_PTR)xctx + 32 + 63) & ~(ULONG_PTR)63);
+
+            xctx->Legacy.Length = sizeof(I386_CONTEXT);
+            xctx->Legacy.Offset = -(LONG)sizeof(I386_CONTEXT);
+            xctx->XState.Length = user_shared_data->XState.Size - sizeof(XSAVE_FORMAT);
+            xctx->XState.Offset = (char *)xs - (char *)xctx;
+            xctx->All.Offset = xctx->Legacy.Offset;
+            xctx->All.Length = sizeof(I386_CONTEXT) + xctx->XState.Offset + xctx->XState.Length;
+        }
+#ifdef _WIN64
+        return STATUS_SUCCESS;
 #endif
     }
 
@@ -2193,7 +2212,7 @@ static void set_native_thread_name( HANDLE handle, const UNICODE_STRING *name )
         return;
     }
 
-    len = ntdll_wcstoumbs( name->Buffer, name->Length / sizeof(WCHAR), nameA, sizeof(nameA), FALSE );
+    len = ntdll_wcstoumbs( name->Buffer, name->Length / sizeof(WCHAR), nameA, sizeof(nameA) - 1, FALSE );
     nameA[len] = '\0';
     thr_set_name( unix_tid, nameA );
 #else
