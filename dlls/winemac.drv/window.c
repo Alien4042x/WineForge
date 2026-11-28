@@ -42,6 +42,7 @@ static unsigned int activate_on_focus_time;
 
 /* WineForge-Internal: launcher-compat/ea-app-focus-return-redraw-v1. */
 static LONG ea_app_redraw_pending;
+static BOOL ea_desktop_process;
 
 static BOOL is_ea_desktop_process(void)
 {
@@ -56,11 +57,16 @@ static BOOL is_ea_desktop_process(void)
         '\\','E','A',' ','D','e','s','k','t','o','p','\\',
         'E','A','D','e','s','k','t','o','p','.','e','x','e',0
     };
-    const UNICODE_STRING *path = &NtCurrentTeb()->Peb->ProcessParameters->ImagePathName;
-    unsigned int path_len = path->Length / sizeof(WCHAR);
+    TEB *teb = NtCurrentTeb();
+    const UNICODE_STRING *path;
+    unsigned int path_len;
     unsigned int install_len = ARRAY_SIZE(install_dirW) - 1;
     unsigned int suffix_len = ARRAY_SIZE(image_suffixW) - 1;
     unsigned int i;
+
+    if (!teb || !teb->Peb || !teb->Peb->ProcessParameters) return FALSE;
+    path = &teb->Peb->ProcessParameters->ImagePathName;
+    path_len = path->Length / sizeof(WCHAR);
 
     if (!path->Buffer || path_len < install_len + suffix_len) return FALSE;
     if (wcsnicmp( path->Buffer + path_len - suffix_len,
@@ -2004,7 +2010,7 @@ bool macdrv_window_got_focus(HWND hwnd)
     {
         TRACE("setting foreground window to %p\n", hwnd);
         if (NtUserSetForegroundWindowInternal(hwnd) &&
-            NtUserGetAncestor(hwnd, GA_ROOT) == hwnd && is_ea_desktop_process() &&
+            NtUserGetAncestor(hwnd, GA_ROOT) == hwnd && ea_desktop_process &&
             InterlockedExchange(&ea_app_redraw_pending, FALSE))
         {
             /* WineForge-Internal: launcher-compat/ea-app-focus-return-redraw-v1. */
@@ -2031,7 +2037,7 @@ void macdrv_window_lost_focus(HWND hwnd)
 
     TRACE("win %p style %08x fg %p\n", hwnd, style, foreground);
 
-    if (NtUserGetAncestor(hwnd, GA_ROOT) == hwnd && is_ea_desktop_process())
+    if (NtUserGetAncestor(hwnd, GA_ROOT) == hwnd && ea_desktop_process)
         InterlockedExchange(&ea_app_redraw_pending, TRUE);
 
     if (hwnd == foreground && (style & (WS_VISIBLE | WS_MINIMIZE)) == WS_VISIBLE)
@@ -2368,6 +2374,8 @@ bool query_min_max_info(HWND hwnd)
 void init_win_context(void)
 {
     pthread_mutexattr_t attr;
+
+    ea_desktop_process = is_ea_desktop_process();
 
     pthread_mutexattr_init(&attr);
     pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
