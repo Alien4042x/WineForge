@@ -42,12 +42,14 @@
 
 #ifdef USE_MACH
 
+#include <bsm/libbsm.h>
 #include <mach/mach.h>
 #include <mach/mach_error.h>
 #include <mach/thread_act.h>
 #include <mach/mach_vm.h>
 #include <servers/bootstrap.h>
 
+/* WineForge-Internal: mach-port-routing. */
 static mach_port_t server_mach_port;
 
 void sigchld_callback(void)
@@ -179,7 +181,7 @@ static int receive_mach_port( struct process *process )
         mach_msg_header_t           header;
         obj_handle_t                handle;
         unsigned int                tid;
-        mach_msg_trailer_t          trailer; /* only present on receive */
+        mach_msg_audit_trailer_t    trailer; /* only present on receive */
     } msg;
     struct thread *thread;
     mach_msg_return_t ret;
@@ -190,7 +192,8 @@ static int receive_mach_port( struct process *process )
     msg.header.msgh_remote_port = MACH_PORT_NULL;
     msg.header.msgh_local_port  = server_mach_port;
 
-    if ((ret = mach_msg_receive( &msg.header )) != MACH_MSG_SUCCESS)
+    if ((ret = mach_msg( &msg.header, MACH_RCV_MSG | MACH_RCV_TRAILER_ELEMENTS(MACH_RCV_TRAILER_AUDIT),
+                         0, sizeof(msg), server_mach_port, MACH_MSG_TIMEOUT_NONE, MACH_PORT_NULL )) != MACH_MSG_SUCCESS)
     {
         fprintf( stderr, "Protocol error: process %04x: ret 0x%08x", process->id, ret );
         kill_process( process, 1 );
@@ -198,10 +201,13 @@ static int receive_mach_port( struct process *process )
     }
 
     /* if anything in the message is invalid, ignore it */
-    if (msg.header.msgh_size != offsetof(typeof(msg), trailer)) return 0;
+    if (msg.header.msgh_size != offsetof(typeof(msg), trailer) ||
+        msg.trailer.msgh_trailer_size != sizeof(msg.trailer)) return 0;
     if (!MACH_PORT_VALID(port = msg.header.msgh_remote_port)) return 0;
 
-    if (!(thread = get_thread_from_id( msg.tid )) || thread->process != process || thread->state == TERMINATED)
+    /* Messages for other live processes can arrive before their server requests. */
+    if (!(thread = get_thread_from_id( msg.tid )) || thread->state == TERMINATED ||
+        thread->unix_pid != audit_token_to_pid( msg.trailer.msgh_audit ))
     {
         if (debug_level) fprintf( stderr, "%04x: *port* %d <- %d bad thread id\n", msg.tid, msg.handle, port );
         mach_port_deallocate( mach_task_self(), port );

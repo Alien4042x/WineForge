@@ -977,6 +977,7 @@ case $host_os in
 
   darwin*)
     LIBEXT="dylib"
+    AC_SUBST(BSM_LIBS,"-lbsm")
     DLLFLAGS="$DLLFLAGS -fPIC"
     LDDLLFLAGS="-fPIC"
     enable_winemac_drv=${enable_winemac_drv:-yes}
