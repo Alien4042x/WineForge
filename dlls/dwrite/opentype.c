@@ -2413,9 +2413,6 @@ static BOOL opentype_decode_namerecord(const struct dwrite_fonttable *table, uns
     offset = GET_BE_WORD(record->offset);
     encoding = GET_BE_WORD(record->encodingID);
 
-    if (!(name = table_read_ensure(table, string_offset + offset, length)))
-        return FALSE;
-
     if (lang_id < 0x8000)
     {
         WCHAR locale[LOCALE_NAME_MAX_LENGTH];
@@ -2427,6 +2424,9 @@ static BOOL opentype_decode_namerecord(const struct dwrite_fonttable *table, uns
 
         if (length)
         {
+            if (!(name = table_read_ensure(table, string_offset + offset, length)))
+                return FALSE;
+
             if (codepage)
             {
                 DWORD len = MultiByteToWideChar(codepage, 0, name, length, NULL, 0);
@@ -2751,6 +2751,8 @@ HRESULT opentype_get_font_facename(struct file_stream_desc *stream_desc, WCHAR *
         hr = opentype_get_font_strings_from_id(&name, OPENTYPE_STRING_TYPOGRAPHIC_SUBFAMILY_NAME, names);
     if (FAILED(hr))
         hr = opentype_get_font_strings_from_id(&name, OPENTYPE_STRING_SUBFAMILY_NAME, names);
+    if (FAILED(hr))
+        hr = opentype_get_font_strings_from_id(&name, OPENTYPE_STRING_FAMILY_NAME, names);
 
     /* User locale is preferred, with fallback to en-us. */
     *lfname = 0;

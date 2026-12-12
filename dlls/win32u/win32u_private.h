@@ -225,14 +225,12 @@ struct gpu_info
 
 extern BOOL get_vulkan_gpus( struct list *gpus );
 
-extern struct fd_desc d3dkmt_object_get_fd_desc( D3DKMT_HANDLE local );
-extern int d3dkmt_object_get_fd( D3DKMT_HANDLE local );
 extern NTSTATUS d3dkmt_destroy_mutex( D3DKMT_HANDLE local );
 
 extern HANDLE open_shared_resource_from_name( const WCHAR *name );
 extern HANDLE open_shared_semaphore_from_name( const WCHAR *name );
 
-extern D3DKMT_HANDLE d3dkmt_create_resource( int fd, struct fd_desc fd_desc, D3DKMT_HANDLE *global );
+extern struct fd_desc wine_server_fd_desc_from_d3dkmt( D3DKMT_FD_DESC_WINE d3dkmt );
 extern D3DKMT_HANDLE d3dkmt_open_resource( D3DKMT_HANDLE global, HANDLE shared, struct fd_desc *fd_desc,
                                            D3DKMT_HANDLE *mutex_local, D3DKMT_HANDLE *sync_local );
 extern NTSTATUS d3dkmt_destroy_resource( D3DKMT_HANDLE local );
@@ -312,6 +310,7 @@ extern HWND get_parent( HWND hwnd );
 extern HWND get_hwnd_message_parent(void);
 extern UINT get_window_dpi_awareness_context( HWND hwnd );
 extern MINMAXINFO get_min_max_info( HWND hwnd );
+extern HWND get_next_active_window( HWND hwnd, BOOL popups );
 extern HWND get_window_relative( HWND hwnd, UINT rel );
 extern DWORD get_window_thread( HWND hwnd, DWORD *process );
 extern HWND is_current_process_window( HWND hwnd );

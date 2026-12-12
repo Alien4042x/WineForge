@@ -956,7 +956,7 @@ static void do_return_status(ULONG ioctl, struct return_status_params *params)
 
     /* Test the overlapped case. */
 
-    file = CreateFileA("\\\\.\\WineTestDriver", FILE_ALL_ACCESS,
+    file = CreateFileA("\\\\.\\WineTestDriver", 0,
             0, NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
     ok(file != INVALID_HANDLE_VALUE, "failed to open device, error %lu\n", GetLastError());
     port = CreateIoCompletionPort(file, NULL, 123, 0);
@@ -1135,7 +1135,7 @@ static void do_return_status(ULONG ioctl, struct return_status_params *params)
 
     got_return_status_apc = 0;
 
-    file = CreateFileA("\\\\.\\WineTestDriver", FILE_ALL_ACCESS,
+    file = CreateFileA("\\\\.\\WineTestDriver", 0,
             0, NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
     ok(file != INVALID_HANDLE_VALUE, "failed to open device, error %lu\n", GetLastError());
 
@@ -1523,6 +1523,14 @@ static void test_create_params(void)
     HANDLE file;
 
     file = CreateFileA("\\\\.\\WineTestDriver", 0, FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+    ok(file == INVALID_HANDLE_VALUE, "got %p\n", file);
+    ok(GetLastError() == ERROR_NOT_READY, "got error %lu\n", GetLastError());
+
+    file = CreateFileA("\\\\.\\WineTestDriver", GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    ok(file == INVALID_HANDLE_VALUE, "got %p\n", file);
+    ok(GetLastError() == ERROR_NOT_READY, "got error %lu\n", GetLastError());
+
+    file = CreateFileA("\\\\.\\WineTestDriver", FILE_WRITE_EA, 0, NULL, OPEN_EXISTING, 0, NULL);
     ok(file == INVALID_HANDLE_VALUE, "got %p\n", file);
     ok(GetLastError() == ERROR_NOT_READY, "got error %lu\n", GetLastError());
 }
@@ -3664,7 +3672,7 @@ START_TEST(ntoskrnl)
     subtest("driver_pnp");
     test_pnp_driver(&ctx);
 
-    subtest("driver_pnp_tree");
+    subtest("driver_pnp2");
     test_pnp_tree_driver(&ctx);
 
 out:

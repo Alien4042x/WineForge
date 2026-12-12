@@ -78,6 +78,7 @@ static const struct opengl_driver_funcs nulldrv_funcs, *driver_funcs = &nulldrv_
 static struct list devices_egl = LIST_INIT( devices_egl );
 static struct egl_platform display_egl;
 static struct opengl_funcs display_funcs;
+static const struct opengl_funcs *funcs = &display_funcs;
 
 static pthread_mutex_t root_context_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct opengl_context *root_core, *root_noerror, *root_compat;
@@ -234,8 +235,6 @@ static const char *parse_version( const char *version, int *major, int *minor )
 
 static void parse_current_extensions( int major, BOOLEAN extensions[GL_EXTENSION_COUNT] )
 {
-    const struct opengl_funcs *funcs = &display_funcs;
-
     if (major >= 3)
     {
         GLint extensions_count;
@@ -306,7 +305,6 @@ static void opengl_context_init( struct opengl_context *context )
     static const BOOLEAN exposed_extensions[GL_EXTENSION_COUNT] = { ALL_GL_CLIENT_EXTS ALL_WGL_EXTS };
 #undef USE_GL_EXT
     struct opengl_context *root = get_root_context( context->attrs );
-    const struct opengl_funcs *funcs = &display_funcs;
     struct opengl_client_context *client;
     BOOL doublebuffer;
     const char *str;
@@ -416,7 +414,6 @@ void opengl_drawable_release( struct opengl_drawable *drawable )
 
     if (!ref)
     {
-        const struct opengl_funcs *funcs = &display_funcs;
         const struct egl_platform *egl = &display_egl;
 
         drawable->funcs->destroy( drawable );
@@ -430,22 +427,26 @@ void opengl_drawable_release( struct opengl_drawable *drawable )
     }
 }
 
-static void opengl_drawable_flush( struct opengl_drawable *drawable, int interval, UINT flags )
+static void opengl_drawable_set_interval( struct opengl_drawable *drawable, int interval )
+{
+    if (!get_client_surface_window( drawable->client )) return;
+    if (interval == drawable->interval) return;
+    drawable->pending_flags |= GL_FLUSH_INTERVAL;
+    drawable->interval = interval;
+}
+
+static void opengl_drawable_resize( struct opengl_drawable *drawable )
+{
+    if (!get_client_surface_window( drawable->client )) return;
+    if (!client_surface_get_size( drawable->client, &drawable->virtual_size, &drawable->monitor_size )) return;
+    drawable->pending_flags |= GL_FLUSH_UPDATED;
+}
+
+static void opengl_drawable_flush( struct opengl_drawable *drawable, UINT flags )
 {
     if (!drawable->funcs->flush) return;
-
-    if (get_client_surface_window( drawable->client ) != NULL)
-    {
-        if (client_surface_get_size( drawable->client, &drawable->virtual_size, &drawable->monitor_size ))
-            flags |= GL_FLUSH_UPDATED;
-
-        if (interval != drawable->interval)
-        {
-            drawable->interval = interval;
-            flags |= GL_FLUSH_INTERVAL;
-        }
-    }
-
+    flags |= drawable->pending_flags;
+    drawable->pending_flags = 0;
     if (flags) drawable->funcs->flush( drawable, flags );
 }
 
@@ -599,7 +600,6 @@ static GLuint framebuffer_program_create( BOOL compat, LONG *gamma_serial )
         "}\n"
         "";
 
-    const struct opengl_funcs *funcs = &display_funcs;
     float ramp_data[GAMMA_RAMP_SIZE * 4];
     GLuint vs = 0, fs = 0, program = 0;
     char error[512];
@@ -789,7 +789,6 @@ static void init_framebuffer_attachment( struct opengl_drawable *drawable, GLenu
     const struct wgl_pixel_format *desc = pixel_formats + drawable->format - 1;
     GLenum internal_format = attachment == GL_DEPTH_ATTACHMENT ? depth_format_from_pfd( desc ) : color_format_from_pfd( desc, drawable->srgb );
     const char *kind = attachment == GL_DEPTH_ATTACHMENT ? "depth" : "color";
-    const struct opengl_funcs *funcs = &display_funcs;
 
     switch (type)
     {
@@ -815,7 +814,6 @@ static void init_framebuffer_attachment( struct opengl_drawable *drawable, GLenu
 
 static void resize_framebuffer_attachment( struct opengl_drawable *drawable, GLenum fbo, GLenum attachment, SIZE size )
 {
-    const struct opengl_funcs *funcs = &display_funcs;
     GLenum type;
     GLuint name;
 
@@ -828,7 +826,6 @@ static void resize_framebuffer_attachment( struct opengl_drawable *drawable, GLe
 static void destroy_framebuffer_attachment( struct opengl_drawable *drawable, GLenum fbo, GLenum attachment )
 {
     const char *kind = attachment == GL_DEPTH_ATTACHMENT ? "depth" : "color";
-    const struct opengl_funcs *funcs = &display_funcs;
     GLenum type;
     GLuint name;
 
@@ -857,7 +854,6 @@ static void create_framebuffer( struct opengl_drawable *drawable, GLuint *fbo, S
 {
     const struct wgl_pixel_format *desc = pixel_formats + drawable->format - 1;
     GLuint count = framebuffer_image_count( drawable ), name;
-    const struct opengl_funcs *funcs = &display_funcs;
     GLenum ret;
 
     funcs->p_glGenFramebuffers( 1, fbo );
@@ -898,7 +894,6 @@ static void create_framebuffer( struct opengl_drawable *drawable, GLuint *fbo, S
 static void resize_framebuffer( struct opengl_drawable *drawable, GLuint fbo, BOOL read, SIZE size )
 {
     const struct wgl_pixel_format *desc = pixel_formats + drawable->format - 1;
-    const struct opengl_funcs *funcs = &display_funcs;
     GLuint count = framebuffer_image_count( drawable );
     GLenum ret;
 
@@ -915,7 +910,6 @@ static void resize_framebuffer( struct opengl_drawable *drawable, GLuint fbo, BO
 static void destroy_framebuffer( struct opengl_drawable *drawable, GLuint fbo )
 {
     const struct wgl_pixel_format *desc = pixel_formats + drawable->format - 1;
-    const struct opengl_funcs *funcs = &display_funcs;
     GLuint count = framebuffer_image_count( drawable );
 
     funcs->p_glBindFramebuffer( GL_FRAMEBUFFER, fbo );
@@ -940,7 +934,6 @@ static void framebuffer_surface_reset( struct opengl_drawable *drawable )
 
     if (surface->program)
     {
-        const struct opengl_funcs *funcs = &display_funcs;
 
         surface->gamma_serial = 0;
         funcs->p_glDeleteProgram( surface->program );
@@ -986,7 +979,7 @@ static NTSTATUS framebuffer_swapchain_acquire_image( struct opengl_drawable *dra
         if (memcmp( &size, &drawable->virtual_size, sizeof(size) ))
         {
             drawable->virtual_size = drawable->monitor_size = size;
-            opengl_drawable_flush( drawable, drawable->interval, GL_FLUSH_UPDATED );
+            opengl_drawable_flush( drawable, GL_FLUSH_UPDATED );
         }
     }
 }
@@ -1004,7 +997,6 @@ static NTSTATUS framebuffer_swapchain_queue_present( struct opengl_drawable *dra
 
 static void blit_framebuffer_surface( struct opengl_drawable *drawable )
 {
-    const struct opengl_funcs *funcs = &display_funcs;
     struct framebuffer_surface *surface = framebuffer_from_opengl_drawable( drawable );
     SIZE src = drawable->virtual_size, dst = drawable->monitor_size;
     BOOL compat = surface->root_context == root_compat;
@@ -1160,8 +1152,14 @@ static void framebuffer_surface_flush( struct opengl_drawable *drawable, UINT fl
 
     if (surface->target)
     {
+        if (flags & GL_FLUSH_UPDATED)
+        {
+            surface->target->virtual_size = drawable->virtual_size;
+            surface->target->monitor_size = drawable->monitor_size;
+        }
         if (flags & GL_FLUSH_PRESENT) drawable->interval = 0;
-        opengl_drawable_flush( surface->target, drawable->interval, flags & ~GL_FLUSH_PRESENT );
+        opengl_drawable_set_interval( surface->target, drawable->interval );
+        opengl_drawable_flush( surface->target, flags & ~GL_FLUSH_PRESENT );
 
         if (flags & GL_FLUSH_PRESENT)
         {
@@ -1177,7 +1175,6 @@ static void framebuffer_surface_flush( struct opengl_drawable *drawable, UINT fl
 static BOOL framebuffer_surface_swap( struct opengl_drawable *drawable )
 {
     struct framebuffer_surface *surface = framebuffer_from_opengl_drawable( drawable );
-    const struct opengl_funcs *funcs = &display_funcs;
 
     TRACE( "%s\n", debugstr_opengl_drawable( drawable ) );
 
@@ -1275,6 +1272,17 @@ static void win32u_set_root_context( struct opengl_context *root )
     else make_thread_context_current( root, NULL );
 }
 
+/* use NtGdiDdDDIEscape as a reference for third-party libraries and to avoid dead code */
+static int get_d3dkmt_unix_fd( D3DKMT_HANDLE local )
+{
+    D3DKMT_ESCAPE escape = { .Type = D3DKMT_ESCAPE_GET_UNIX_FD_WINE, .hContext = local };
+    int fd;
+
+    escape.PrivateDriverDataSize = sizeof(fd);
+    escape.pPrivateDriverData = (void *)&fd;
+    return NtGdiDdDDIEscape( &escape ) ? -1 : fd;
+}
+
 #ifdef SONAME_LIBEGL
 
 static const struct opengl_drawable_funcs egldrv_pbuffer_funcs;
@@ -1293,7 +1301,7 @@ static void egldrv_init_egl_platform( struct egl_platform *platform )
 
 static void *egldrv_get_proc_address( const char *name )
 {
-    return display_funcs.p_eglGetProcAddress( name );
+    return funcs->p_eglGetProcAddress( name );
 }
 
 /* list of flags with which each EGL config will be combined */
@@ -1311,7 +1319,6 @@ static const struct pixel_format_flags
 
 static UINT egldrv_init_pixel_formats( UINT *onscreen_count )
 {
-    const struct opengl_funcs *funcs = &display_funcs;
     struct egl_platform *egl = &display_egl;
     EGLConfig *configs;
     EGLint i, j, render, count;
@@ -1360,7 +1367,6 @@ static UINT egldrv_init_pixel_formats( UINT *onscreen_count )
 
 static BOOL describe_egl_config( EGLConfig config, struct wgl_pixel_format *fmt, const struct pixel_format_flags *alias )
 {
-    const struct opengl_funcs *funcs = &display_funcs;
     struct egl_platform *egl = &display_egl;
     EGLint value, surface_type;
     PIXELFORMATDESCRIPTOR *pfd = &fmt->pfd;
@@ -1510,7 +1516,6 @@ static BOOL egldrv_surface_create( struct client_surface *client, int format, st
 static BOOL egldrv_pbuffer_create( HDC hdc, int format, SIZE size, BOOL largest, GLenum texture_format, GLenum texture_target,
                                    GLint max_level, struct opengl_drawable **drawable )
 {
-    const struct opengl_funcs *funcs = &display_funcs;
     const struct egl_platform *egl = &display_egl;
     EGLint attribs[13], *attrib = attribs;
     struct opengl_drawable *gl;
@@ -1583,7 +1588,6 @@ static BOOL egldrv_pbuffer_create( HDC hdc, int format, SIZE size, BOOL largest,
 static struct opengl_context *egldrv_context_create( const struct opengl_context_attrs *attrs, struct opengl_context *share )
 {
     EGLContext host_share = share ? share->host_context : NULL;
-    const struct opengl_funcs *funcs = &display_funcs;
     const struct egl_platform *egl = &display_egl;
     EGLint err, attribs[16], *attr = attribs;
     struct opengl_context *context;
@@ -1642,7 +1646,6 @@ static struct opengl_context *egldrv_context_create( const struct opengl_context
 
 static BOOL egldrv_context_destroy( struct opengl_context *context )
 {
-    const struct opengl_funcs *funcs = &display_funcs;
     const struct egl_platform *egl = &display_egl;
 
     TRACE( "context %p\n", context );
@@ -1654,7 +1657,6 @@ static BOOL egldrv_context_destroy( struct opengl_context *context )
 
 static BOOL egldrv_context_activate( struct opengl_context *context, struct opengl_drawable *draw, struct opengl_drawable *read )
 {
-    const struct opengl_funcs *funcs = &display_funcs;
     const struct egl_platform *egl = &display_egl;
 
     TRACE( "context %p, draw %s, read %s\n", context, debugstr_opengl_drawable( draw ), debugstr_opengl_drawable( read ) );
@@ -1669,7 +1671,6 @@ static void egldrv_pbuffer_destroy( struct opengl_drawable *drawable )
 
 static D3DKMT_HANDLE egldrv_texture_export( GLuint texture, D3DKMT_HANDLE *global )
 {
-    const struct opengl_funcs *funcs = &display_funcs;
     const struct egl_platform *egl = &display_egl;
     struct opengl_context *context = NtCurrentTeb()->glReserved2;
     struct fd_desc desc = { .type = FD_DMA_BUF };
@@ -1707,12 +1708,23 @@ failed:
     return 0;
 }
 
+/* use NtGdiDdDDIEscape as a reference for third-party libraries and to avoid dead code */
+static struct fd_desc get_d3dkmt_fd_desc( D3DKMT_HANDLE local )
+{
+    D3DKMT_ESCAPE escape = { .Type = D3DKMT_ESCAPE_GET_FD_DESC_WINE, .hContext = local };
+    D3DKMT_FD_DESC_WINE desc;
+
+    escape.PrivateDriverDataSize = sizeof(desc);
+    escape.pPrivateDriverData = (void *)&desc;
+    NtGdiDdDDIEscape( &escape );
+    return wine_server_fd_desc_from_d3dkmt( desc );
+}
+
 static BOOL egldrv_texture_import( GLuint texture, D3DKMT_HANDLE local, SIZE size )
 {
-    const struct opengl_funcs *funcs = &display_funcs;
     const struct egl_platform *egl = &display_egl;
     struct opengl_context *context = NtCurrentTeb()->glReserved2;
-    struct fd_desc desc = d3dkmt_object_get_fd_desc( local );
+    struct fd_desc desc = get_d3dkmt_fd_desc( local );
     int fd = -1;
 
     TRACE( "texture %u local %#x size %s\n", texture, local, debugstr_size(&size) );
@@ -1735,7 +1747,7 @@ static BOOL egldrv_texture_import( GLuint texture, D3DKMT_HANDLE local, SIZE siz
         };
         EGLImage *image;
 
-        if ((fd = attribs[1] = d3dkmt_object_get_fd( local )) == -1) break;
+        if ((fd = attribs[1] = get_d3dkmt_unix_fd( local )) == -1) break;
 
         if (!egl->extensions[EGL_EXT_image_dma_buf_import] || !egl->extensions[EGL_EXT_image_dma_buf_import_modifiers] ||
             !context->extensions[GL_EXT_EGL_image_storage])
@@ -1800,17 +1812,16 @@ static BOOL egl_init( const struct opengl_driver_funcs **driver_funcs )
 #define USE_GL_FUNC(func) { .name = #func, .ptr = (void *)&display_funcs.p_ ## func },
     static const struct { const char *name; void **ptr; } procs[] = { ALL_EGL_FUNCS ALL_EGL_EXT_FUNCS };
 #undef USE_GL_FUNC
-    struct opengl_funcs *funcs = &display_funcs;
     const char *str;
 
-    if (!(funcs->egl_handle = dlopen( SONAME_LIBEGL, RTLD_NOW | RTLD_GLOBAL )))
+    if (!(display_funcs.egl_handle = dlopen( SONAME_LIBEGL, RTLD_NOW | RTLD_GLOBAL )))
     {
         ERR( "Failed to load %s: %s\n", SONAME_LIBEGL, dlerror() );
         return FALSE;
     }
 
 #define LOAD_FUNCPTR( name )                                    \
-    if (!(funcs->p_##name = dlsym( funcs->egl_handle, #name ))) \
+    if (!(display_funcs.p_##name = dlsym( display_funcs.egl_handle, #name ))) \
     {                                                           \
         ERR( "Failed to find EGL function %s\n", #name );       \
         goto failed;                                            \
@@ -1819,7 +1830,7 @@ static BOOL egl_init( const struct opengl_driver_funcs **driver_funcs )
     LOAD_FUNCPTR( eglQueryString );
 #undef LOAD_FUNCPTR
 
-    if (!(str = funcs->p_eglQueryString( EGL_NO_DISPLAY, EGL_EXTENSIONS )))
+    if (!(str = display_funcs.p_eglQueryString( EGL_NO_DISPLAY, EGL_EXTENSIONS )))
     {
         ERR( "Failed to find client extensions\n" );
         goto failed;
@@ -1840,7 +1851,7 @@ static BOOL egl_init( const struct opengl_driver_funcs **driver_funcs )
 
     for (int i = 0; i < ARRAY_SIZE(procs); i++)
     {
-        if (!*procs[i].ptr) *procs[i].ptr = funcs->p_eglGetProcAddress( procs[i].name );
+        if (!*procs[i].ptr) *procs[i].ptr = display_funcs.p_eglGetProcAddress( procs[i].name );
         if (!*procs[i].ptr) WARN( "%s not found.\n", procs[i].name );
     }
 
@@ -1848,8 +1859,8 @@ static BOOL egl_init( const struct opengl_driver_funcs **driver_funcs )
     return TRUE;
 
 failed:
-    dlclose( funcs->egl_handle );
-    funcs->egl_handle = NULL;
+    dlclose( display_funcs.egl_handle );
+    display_funcs.egl_handle = NULL;
     return FALSE;
 }
 
@@ -2542,7 +2553,6 @@ static GLenum drawable_buffer_from_buffer( struct opengl_drawable *drawable, GLe
 
 static BOOL flush_memory_dc( struct opengl_context *context, HDC hdc, BOOL write, void (*flush)(void) )
 {
-    const struct opengl_funcs *funcs = &display_funcs;
     BOOL ret = TRUE;
     BITMAPOBJ *bmp;
     DC *dc;
@@ -2564,7 +2574,7 @@ static BOOL flush_memory_dc( struct opengl_context *context, HDC hdc, BOOL write
             struct opengl_drawable *drawable = dc->opengl_drawable;
 
             make_thread_context_current( context->root_context, drawable );
-            opengl_drawable_flush( drawable, 0, GL_FLUSH_ACTIVATE );
+            opengl_drawable_flush( drawable, GL_FLUSH_ACTIVATE );
 
             if (write && drawable->draw_fbo)
             {
@@ -2640,7 +2650,6 @@ static BOOL create_memory_pbuffer( struct opengl_context *context, HDC hdc, void
 
 static BOOL win32u_wglSetPixelFormat( HDC hdc, int new_format, const PIXELFORMATDESCRIPTOR *pfd )
 {
-    const struct opengl_funcs *funcs = &display_funcs;
     UINT total, onscreen;
     HWND hwnd;
 
@@ -2701,7 +2710,6 @@ void release_opengl_drawables( struct list *drawables )
 static BOOL win32u_wglSetPixelFormatWINE( HDC hdc, int format )
 {
     struct list *ptr, drawables = LIST_INIT( drawables );
-    const struct opengl_funcs *funcs = &display_funcs;
     struct opengl_drawable *drawable;
     UINT total, onscreen;
     HWND hwnd;
@@ -2812,8 +2820,10 @@ static BOOL context_sync_drawables( struct opengl_context *context, HDC draw_hdc
         if (old_read && old_read != context->draw && old_read != context->read)
             set_window_opengl_drawable( old_read->hwnd, old_read, FALSE );
 
-        opengl_drawable_flush( context->read, context->read->interval, GL_FLUSH_ACTIVATE );
-        opengl_drawable_flush( context->draw, context->draw->interval, GL_FLUSH_ACTIVATE );
+        opengl_drawable_resize( context->read );
+        opengl_drawable_flush( context->read, GL_FLUSH_ACTIVATE );
+        opengl_drawable_resize( context->draw );
+        opengl_drawable_flush( context->draw, GL_FLUSH_ACTIVATE );
     }
     else if (previous)
     {
@@ -2884,7 +2894,6 @@ static void opengl_client_pbuffer_init( HPBUFFERARB client_pbuffer, struct pbuff
 static BOOL win32u_pbuffer_create( HDC hdc, int format, SIZE size, const int *attribs,
                                    HPBUFFERARB client_pbuffer )
 {
-    const struct opengl_funcs *funcs = &display_funcs;
     struct pbuffer *pbuffer;
     UINT total, onscreen;
 
@@ -3035,7 +3044,6 @@ static GLenum binding_from_target( GLenum target )
 
 static BOOL win32u_wglBindTexImageARB( HPBUFFERARB client_pbuffer, int buffer )
 {
-    const struct opengl_funcs *funcs = &display_funcs;
     struct pbuffer *pbuffer = pbuffer_from_client_pbuffer( client_pbuffer );
     int prev_texture = 0, format = win32u_wglGetPixelFormat( pbuffer->hdc );
     struct opengl_context *current = NtCurrentTeb()->glContext;
@@ -3088,7 +3096,7 @@ static BOOL win32u_wglBindTexImageARB( HPBUFFERARB client_pbuffer, int buffer )
     funcs->p_glGetIntegerv( binding_from_target( pbuffer->texture_target ), &prev_texture );
 
     make_thread_context_current( current->root_context, pbuffer->drawable );
-    opengl_drawable_flush( pbuffer->drawable, 0, GL_FLUSH_ACTIVATE );
+    opengl_drawable_flush( pbuffer->drawable, GL_FLUSH_ACTIVATE );
 
     /* Make sure that the prev_texture is set as the current texture state isn't shared
      * between contexts. After that copy the pbuffer texture data. */
@@ -3293,7 +3301,6 @@ static BOOL flush_memory_pbuffer( void (*flush)(void) )
 
 static BOOL win32u_context_flush( struct opengl_context *context, void (*flush)(void), UINT flags )
 {
-    const struct opengl_funcs *funcs = &display_funcs;
     struct opengl_drawable *draw = context->draw;
     int interval;
 
@@ -3308,7 +3315,9 @@ static BOOL win32u_context_flush( struct opengl_context *context, void (*flush)(
 
     if (flush) flush();
     if (flush == funcs->p_glFinish) flags |= GL_FLUSH_FINISHED;
-    opengl_drawable_flush( draw, interval, flags );
+    opengl_drawable_set_interval( draw, interval );
+    opengl_drawable_resize( draw );
+    opengl_drawable_flush( draw, flags );
     if (flags & GL_FLUSH_FORCE_SWAP) opengl_drawable_swap( draw );
 
     return TRUE;
@@ -3317,7 +3326,6 @@ static BOOL win32u_context_flush( struct opengl_context *context, void (*flush)(
 static BOOL win32u_wglSwapBuffers( HDC hdc )
 {
     struct opengl_context *context = NtCurrentTeb()->glContext;
-    const struct opengl_funcs *funcs = &display_funcs;
     struct opengl_drawable *draw;
     int interval;
     HWND hwnd;
@@ -3334,7 +3342,9 @@ static BOOL win32u_wglSwapBuffers( HDC hdc )
     if (context) opengl_drawable_add_ref( (draw = context->draw) );
     else if (!(draw = get_window_current_drawable( hwnd ))) return FALSE;
 
-    opengl_drawable_flush( draw, interval, 0 );
+    opengl_drawable_set_interval( draw, interval );
+    opengl_drawable_resize( draw );
+    opengl_drawable_flush( draw, 0 );
     ret = opengl_drawable_swap( draw );
     opengl_drawable_release( draw );
 
@@ -3389,7 +3399,6 @@ static int win32u_wglGetSwapIntervalEXT(void)
 
 static void set_gl_error( GLenum error )
 {
-    const struct opengl_funcs *funcs = &display_funcs;
     struct opengl_client_context *client;
     struct opengl_context *ctx;
 
@@ -3529,7 +3538,6 @@ static const char *win32u_wglQueryCurrentRendererStringWINE( GLenum attribute )
 
 static GLenum import_memory( GLuint memory, GLuint64 size, GLenum type, void *handle )
 {
-    const struct opengl_funcs *funcs = &display_funcs;
     D3DKMT_HANDLE local, mutex, sync;
     struct fd_desc desc;
     GLenum err;
@@ -3552,7 +3560,7 @@ static GLenum import_memory( GLuint memory, GLuint64 size, GLenum type, void *ha
     {
     case FD_OPAQUE:
     {
-        int fd = d3dkmt_object_get_fd( local );
+        int fd = get_d3dkmt_unix_fd( local );
         d3dkmt_destroy_resource( local );
         if (fd < 0) return GL_INVALID_VALUE;
 
@@ -3592,7 +3600,6 @@ static void win32u_glImportMemoryWin32NameEXT( GLuint memory, GLuint64 size, GLe
 
 static GLenum import_semaphore( GLuint semaphore, GLenum type, void *handle )
 {
-    const struct opengl_funcs *funcs = &display_funcs;
     D3DKMT_HANDLE local;
     struct fd_desc desc;
     GLenum err;
@@ -3613,7 +3620,7 @@ static GLenum import_semaphore( GLuint semaphore, GLenum type, void *handle )
     {
     case FD_OPAQUE:
     {
-        int fd = d3dkmt_object_get_fd( local );
+        int fd = get_d3dkmt_unix_fd( local );
         d3dkmt_destroy_sync( local );
         if (fd < 0) return GL_INVALID_VALUE;
 
@@ -3651,7 +3658,7 @@ void win32u_glImportSemaphoreWin32NameEXT( GLuint semaphore, GLenum type, const 
     }
 }
 
-static void display_funcs_init(void)
+static struct opengl_funcs *opengl_funcs_init(void)
 {
 #define USE_GL_FUNC(func) { .name = #func, .ptr = (void *)&display_funcs.p_ ## func },
     static const struct { const char *name; void **ptr; } procs[] = { ALL_GL_FUNCS ALL_GL_EXT_FUNCS };
@@ -3666,12 +3673,20 @@ static void display_funcs_init(void)
     else if (egl_init( &driver_funcs )) TRACE( "Initialized EGL library\n" );
 
     if ((status = user_driver->pOpenGLInit( WINE_OPENGL_DRIVER_VERSION, &display_funcs, &driver_funcs )))
+    {
         WARN( "Failed to initialize the driver OpenGL functions, status %#x\n", status );
+        return NULL;
+    }
     init_egl_platforms( &display_funcs, driver_funcs );
 
-    formats_count = driver_funcs->p_init_pixel_formats( &onscreen_count );
-    if (!(pixel_formats = malloc( formats_count * sizeof(*pixel_formats) ))) ERR( "Failed to allocate memory for pixel formats\n" );
-    else for (int i = 0; i < formats_count; i++) driver_funcs->p_describe_pixel_format( i + 1, pixel_formats + i );
+    if (!(formats_count = driver_funcs->p_init_pixel_formats( &onscreen_count )) ||
+        !(pixel_formats = malloc( formats_count * sizeof(*pixel_formats) )))
+    {
+        WARN( "Failed to find or initialize OpenGL pixel formats\n" );
+        return NULL;
+    }
+
+    for (int i = 0; i < formats_count; i++) driver_funcs->p_describe_pixel_format( i + 1, pixel_formats + i );
 
     for (int i = 0; i < ARRAY_SIZE(procs); i++)
     {
@@ -3692,7 +3707,7 @@ static void display_funcs_init(void)
     display_funcs.p_context_create = win32u_context_create;
     display_funcs.p_context_destroy = win32u_context_destroy;
 
-    root = get_root_context( core_attrs );
+    if (!(root = get_root_context( core_attrs ))) return NULL;
     make_internal_context_current( root, NULL );
     driver_funcs->p_init_extensions( &display_funcs, root->extensions );
     make_client_context_current();
@@ -3769,6 +3784,13 @@ static void display_funcs_init(void)
         LIST_FOR_EACH_ENTRY_SAFE( egl, next, &devices_egl, struct egl_platform, entry )
             init_device_info( egl, &display_funcs );
     }
+
+    return &display_funcs;
+}
+
+static void opengl_funcs_init_once(void)
+{
+    if (!(funcs = opengl_funcs_init())) WARN( "Failed to initialize OpenGL\n" );
 }
 
 /***********************************************************************
@@ -3785,12 +3807,13 @@ const struct opengl_funcs *__wine_get_opengl_driver( UINT version )
         return NULL;
     }
 
-    pthread_once( &init_once, display_funcs_init );
-    return &display_funcs;
+    pthread_once( &init_once, opengl_funcs_init_once );
+    return funcs;
 }
 
 BOOL get_opengl_gpus( struct list *gpus )
 {
+#ifdef SONAME_LIBEGL
     struct egl_platform *egl;
 
     if (!__wine_get_opengl_driver( WINE_OPENGL_DRIVER_VERSION )) return FALSE;
@@ -3807,6 +3830,7 @@ BOOL get_opengl_gpus( struct list *gpus )
         gpu->memory = egl->video_memory;
         list_add_tail( gpus, &gpu->entry );
     }
+#endif
 
     return TRUE;
 }
@@ -3815,7 +3839,6 @@ void cleanup_opengl_thread(void)
 {
     struct opengl_context *context = NtCurrentTeb()->glContext;
     struct user_thread_info *info = get_user_thread_info();
-    const struct opengl_funcs *funcs = &display_funcs;
     const struct egl_platform *egl = &display_egl;
     struct opengl_thread_data *data;
     BOOL ret = TRUE;
@@ -3907,8 +3930,11 @@ D3DKMT_HANDLE create_opengl_swapchain( HWND toplevel, HWND hwnd )
 
     for (UINT i = 0; i < ARRAY_SIZE(resources); i++)
     {
-        funcs->p_glTexStorage2D( GL_TEXTURE_2D, 1, GL_RGBA8, size.cx, size.cy );
-        resources[i] = driver_funcs->p_texture_export( texture, &global );
+        if ((resources[i] = user_driver->pCreateD3DKMTResource( D3DDDIFMT_X8R8G8B8, size, &global )) == -1)
+        {
+            funcs->p_glTexStorage2D( GL_TEXTURE_2D, 1, GL_RGBA8, size.cx, size.cy );
+            resources[i] = driver_funcs->p_texture_export( texture, &global );
+        }
         if (!resources[i]) goto failed;
     }
 
@@ -3944,7 +3970,6 @@ BOOL destroy_opengl_swapchain( HWND toplevel, D3DKMT_HANDLE global )
 
 BOOL present_opengl_swapchain( HWND toplevel, D3DKMT_HANDLE global, UINT index )
 {
-    const struct opengl_funcs *funcs = &display_funcs;
     struct opengl_swapchain *swapchain;
     D3DKMT_HANDLE image;
     GLuint fbo, tex;
@@ -3958,7 +3983,9 @@ BOOL present_opengl_swapchain( HWND toplevel, D3DKMT_HANDLE global, UINT index )
     dst = swapchain->drawable->monitor_size;
 
     make_thread_context_current( NULL, swapchain->drawable );
-    opengl_drawable_flush( swapchain->drawable, 0, GL_FLUSH_ACTIVATE );
+    opengl_drawable_set_interval( swapchain->drawable, 0 );
+    opengl_drawable_resize( swapchain->drawable );
+    opengl_drawable_flush( swapchain->drawable, GL_FLUSH_ACTIVATE );
 
     funcs->p_glGenFramebuffers( 1, &fbo );
     funcs->p_glGenTextures( 1, &tex );

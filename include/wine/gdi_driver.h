@@ -41,6 +41,7 @@
 #include "wine/vulkan.h"
 #include "wine/list.h"
 #include "wine/debug.h"
+#include "wine/server.h"
 
 struct gdi_dc_funcs;
 struct opengl_funcs;
@@ -224,7 +225,7 @@ struct gdi_dc_funcs
 };
 
 /* increment this when you change the DC function table */
-#define WINE_GDI_DRIVER_VERSION 110
+#define WINE_GDI_DRIVER_VERSION 111
 
 #define GDI_PRIORITY_NULL_DRV        0  /* null driver */
 #define GDI_PRIORITY_FONT_DRV      100  /* any font driver */
@@ -249,6 +250,8 @@ static inline void push_dc_driver( PHYSDEV *dev, PHYSDEV physdev, const struct g
     physdev->hdc = (*dev)->hdc;
     *dev = physdev;
 }
+
+W32KAPI D3DKMT_HANDLE d3dkmt_create_resource( int fd, struct fd_desc fd_desc, D3DKMT_HANDLE *global );
 
 /* support for client surfaces */
 
@@ -276,6 +279,7 @@ struct client_surface
     int                                format;         /* pixel format of the surface */
     LONG                               updated;        /* has been moved / resized / reparented */
     HWND                               toplevel;       /* toplevel window of the surface */
+    BOOL                               layered;        /* toplevel window is an ULW layered window */
     LONG                               offscreen;      /* client window is offscreen */
     RECT                               virtual_rect;   /* virtual size and position in the toplevel ancestor, relative to its visible rect */
     RECT                               monitor_rect;   /* raw physical size and position in the toplevel ancestor, relative to its visible rect */
@@ -436,6 +440,7 @@ struct user_driver_funcs
     BOOL    (*pGetWindowStyleMasks)(HWND,UINT,UINT,UINT*,UINT*);
     BOOL    (*pGetWindowStateUpdates)(HWND,UINT*,UINT*,RECT*,HWND*);
     struct client_surface *(*pCreateClientSurface)(HWND,int,BOOL);
+    D3DKMT_HANDLE (*pCreateD3DKMTResource)(D3DDDIFORMAT,SIZE,D3DKMT_HANDLE*);
     BOOL    (*pCreateWindowSurface)(HWND,BOOL,const RECT *,struct window_surface**);
     void    (*pMoveWindowBits)(HWND,const struct window_rects *,const struct window_rects *,const RECT *);
     void    (*pWindowPosChanged)(HWND,HWND,HWND,UINT,const struct window_rects*,struct window_surface*);

@@ -30,42 +30,22 @@
 #pragma GCC diagnostic ignored "-Wdeclaration-after-statement"
 
 
-/* Condition values for an NSConditionLock. Used to signal between run_cocoa_app
-   and macdrv_start_cocoa_app so the latter knows when the former is running
-   the application event loop. */
-enum {
-    COCOA_APP_NOT_RUNNING,
-    COCOA_APP_RUNNING,
-};
-
-
-struct cocoa_app_startup_info {
-    NSConditionLock*    lock;
-    unsigned long long  tickcount;
-    uint64_t            uptime_ns;
-    BOOL                success;
-};
-
-
 /***********************************************************************
  *              run_cocoa_app
  *
  * Transforms the main thread from merely idling in its run loop to
  * being a Cocoa application running its event loop.
  *
- * This will be the perform callback of a custom run loop source that
- * will be scheduled in the main thread's run loop from a secondary
- * thread by macdrv_start_cocoa_app.  This function communicates that
- * it has successfully started the application by changing the condition
- * of a shared NSConditionLock, passed in via the info parameter.
+ * This is called by a block performed on the main thread's run loop,
+ * from a secondary thread by macdrv_start_cocoa_app().
+ * This function communicates that it has successfully started the application
+ * by signaling a dispatch_semaphore, passed in via the info parameter.
  *
  * This function never returns.  It's the new permanent home of the
  * main thread.
  */
-static void run_cocoa_app(void* info)
+static void run_cocoa_app(dispatch_semaphore_t sema, unsigned long long tickcount, uint64_t uptime_ns, BOOL* success)
 {
-    struct cocoa_app_startup_info* startup_info = info;
-    NSConditionLock* lock = startup_info->lock;
     BOOL created_app = FALSE;
 
     @autoreleasepool
@@ -80,19 +60,14 @@ static void run_cocoa_app(void* info)
         {
             WineApplicationController* controller = [WineApplicationController sharedController];
             [NSApp setWineController:controller];
-            [controller computeEventTimeAdjustmentFromTicks:startup_info->tickcount uptime:startup_info->uptime_ns];
-            startup_info->success = TRUE;
+            [controller computeEventTimeAdjustmentFromTicks:tickcount uptime:uptime_ns];
+            *success = YES;
         }
 
-        /* Retain the lock while we're using it, so macdrv_start_cocoa_app()
-           doesn't deallocate it in the middle of us unlocking it. */
-        [lock retain];
-        [lock lock];
-        [lock unlockWithCondition:COCOA_APP_RUNNING];
-        [lock release];
+        dispatch_semaphore_signal(sema);
     }
 
-    if (created_app && startup_info->success)
+    if (created_app && *success)
     {
         @autoreleasepool
         {
@@ -108,19 +83,17 @@ static void run_cocoa_app(void* info)
  *
  * Tells the main thread to transform itself into a Cocoa application.
  *
- * Returns 0 on success, non-zero on failure.
+ * Returns true on success, false on failure.
  */
-int macdrv_start_cocoa_app(unsigned long long tickcount)
+bool macdrv_start_cocoa_app(unsigned long long tickcount)
 {
 @autoreleasepool
 {
-    int ret = -1;
-    CFRunLoopSourceRef source;
-    struct cocoa_app_startup_info startup_info;
-    uint64_t uptime_mach = mach_absolute_time();
+    bool ret = false;
+    uint64_t uptime_mach = mach_absolute_time(), uptime_ns;
     mach_timebase_info_data_t mach_timebase;
-    NSDate* timeLimit;
-    CFRunLoopSourceContext source_context = { 0 };
+    dispatch_semaphore_t sema;
+    __block BOOL success = NO;
 
     /* Make sure Cocoa is in multi-threading mode by detaching a
        do-nothing thread. */
@@ -128,35 +101,24 @@ int macdrv_start_cocoa_app(unsigned long long tickcount)
                              toTarget:[NSThread class]
                            withObject:nil];
 
-    startup_info.lock = [[NSConditionLock alloc] initWithCondition:COCOA_APP_NOT_RUNNING];
-    startup_info.tickcount = tickcount;
-    startup_info.success = FALSE;
+    sema = dispatch_semaphore_create(0);
 
     mach_timebase_info(&mach_timebase);
-    startup_info.uptime_ns = uptime_mach * mach_timebase.numer / mach_timebase.denom;
+    uptime_ns = uptime_mach * mach_timebase.numer / mach_timebase.denom;
 
-    timeLimit = [NSDate dateWithTimeIntervalSinceNow:5];
-
-    source_context.info = &startup_info;
-    source_context.perform = run_cocoa_app;
-    source = CFRunLoopSourceCreate(NULL, 0, &source_context);
-
-    if (source && startup_info.lock && timeLimit)
+    if (sema)
     {
-        CFRunLoopAddSource(CFRunLoopGetMain(), source, kCFRunLoopCommonModes);
-        CFRunLoopSourceSignal(source);
+        CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, ^{
+            run_cocoa_app(sema, tickcount, uptime_ns, &success);
+        });
         CFRunLoopWakeUp(CFRunLoopGetMain());
 
-        if ([startup_info.lock lockWhenCondition:COCOA_APP_RUNNING beforeDate:timeLimit])
-        {
-            [startup_info.lock unlock];
-            ret = !startup_info.success;
-        }
+        if (!dispatch_semaphore_wait(sema,
+                                     dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)))
+            ret = success;
     }
 
-    if (source)
-        CFRelease(source);
-    [startup_info.lock release];
+    dispatch_release(sema);
     return ret;
 }
 }

@@ -790,9 +790,9 @@ static HRESULT d2d_device_context_update_ps_cb(struct d2d_device_context *contex
     cb_data->is_arc = is_arc;
     cb_data->pad[0] = 0;
     cb_data->pad[1] = 0;
-    if (!d2d_brush_fill_cb(brush, &cb_data->colour_brush))
+    if (!d2d_brush_fill_cb(brush, context, &cb_data->colour_brush))
         WARN("Failed to initialize colour brush buffer.\n");
-    if (!d2d_brush_fill_cb(opacity_brush, &cb_data->opacity_brush))
+    if (!d2d_brush_fill_cb(opacity_brush, context, &cb_data->opacity_brush))
         WARN("Failed to initialize opacity brush buffer.\n");
 
     ID3D11DeviceContext_Unmap(d3d_context, (ID3D11Resource *)context->ps_cb, 0);
@@ -1185,13 +1185,33 @@ static void d2d_device_context_draw_bitmap(struct d2d_device_context *context, I
     D2D1_BRUSH_PROPERTIES brush_desc;
     struct d2d_brush *brush;
     D2D1_SIZE_F size;
+    D2D_SIZE_U pixel_size;
     D2D1_RECT_F s, d;
     HRESULT hr;
 
     if (perspective_transform)
         FIXME("Perspective transform is ignored.\n");
 
-    size = ID2D1Bitmap_GetSize(bitmap);
+    switch (context->drawing_state.unitMode)
+    {
+
+        case D2D1_UNIT_MODE_PIXELS:
+            pixel_size = ID2D1Bitmap_GetPixelSize(bitmap);
+            size.width = pixel_size.width;
+            size.height = pixel_size.height;
+            break;
+
+        case D2D1_UNIT_MODE_DIPS:
+            size = ID2D1Bitmap_GetSize(bitmap);
+            break;
+
+        default:
+            WARN("Unknown unit mode %#x.\n", context->drawing_state.unitMode);
+            size.width = 0.0f;
+            size.height = 0.0f;
+            break;
+    }
+
     d2d_rect_set(&s, 0.0f, 0.0f, size.width, size.height);
     if (src_rect && src_rect->left <= src_rect->right
             && src_rect->top <= src_rect->bottom)
@@ -2923,8 +2943,10 @@ static void STDMETHODCALLTYPE d2d_device_context_DrawGeometryRealization(ID2D1De
 {
     struct d2d_device_context *context = impl_from_ID2D1DeviceContext(iface);
     struct d2d_geometry_realization *r = unsafe_impl_from_ID2D1GeometryRealization(realization);
+    const struct d2d_geometry *geometry_impl = unsafe_impl_from_ID2D1Geometry(r->geometry);
+    struct d2d_brush *brush_impl = unsafe_impl_from_ID2D1Brush(brush);
 
-    FIXME("iface %p, realization %p, brush %p semi-stub!\n", iface, realization, brush);
+    TRACE("iface %p, realization %p, brush %p.\n", iface, realization, brush);
 
     if (context->target.type == D2D_TARGET_COMMAND_LIST)
     {
@@ -2939,6 +2961,12 @@ static void STDMETHODCALLTYPE d2d_device_context_DrawGeometryRealization(ID2D1De
         }
         return;
     }
+
+    /* TODO: presumably this should instead render realized primitives */
+    if (r->filled)
+        d2d_device_context_fill_geometry(context, geometry_impl, brush_impl, NULL);
+    else
+        d2d_device_context_draw_geometry(context, geometry_impl, brush_impl, r->stroke_width);
 }
 
 static HRESULT STDMETHODCALLTYPE d2d_device_context_CreateInk(ID2D1DeviceContext6 *iface,
@@ -3162,10 +3190,19 @@ static HRESULT STDMETHODCALLTYPE d2d_device_context_GetSvgGlyphImage(ID2D1Device
 static HRESULT STDMETHODCALLTYPE d2d_device_context_CreateSvgDocument(ID2D1DeviceContext6 *iface,
         IStream *input_xml_stream, D2D1_SIZE_F viewport_size, ID2D1SvgDocument **svg_document)
 {
-    FIXME("iface %p, input_xml_stream %p, svg_document %p stub!\n", iface, input_xml_stream,
-            svg_document);
+    struct d2d_device_context *context = impl_from_ID2D1DeviceContext(iface);
+    struct d2d_svg_doc *object;
+    HRESULT hr;
 
-    return E_NOTIMPL;
+    TRACE("iface %p, input_xml_stream %p, viewport_size {%f, %f}, svg_document %p.\n",
+            iface, input_xml_stream, viewport_size.width, viewport_size.height, svg_document);
+
+    if (SUCCEEDED(hr = d2d_svg_doc_create(context, input_xml_stream, viewport_size, &object)))
+        *svg_document = &object->ID2D1SvgDocument_iface;
+    else
+        *svg_document = NULL;
+
+    return hr;
 }
 
 static void STDMETHODCALLTYPE d2d_device_context_DrawSvgDocument(ID2D1DeviceContext6 *iface,

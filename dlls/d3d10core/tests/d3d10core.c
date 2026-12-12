@@ -1,5 +1,6 @@
 /*
  * Copyright 2008 Henri Verbeet for CodeWeavers
+ * Copyright 2018-2023,2026 Elizabeth Figura for CodeWeavers
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -23,6 +24,7 @@
 #define COBJMACROS
 #include "initguid.h"
 #include "d3d11_4.h"
+#include "d3dcompiler.h"
 #include "wine/wined3d.h"
 #include "wine/test.h"
 
@@ -81,6 +83,23 @@ struct uvec4
 {
     unsigned int x, y, z, w;
 };
+
+static ID3D10Blob *compile_shader(const char *source, size_t len, const char *profile)
+{
+    ID3D10Blob *bytecode = NULL, *errors = NULL;
+    HRESULT hr;
+
+    hr = D3DCompile(source, len, NULL, NULL, NULL, "main", profile, 0, 0, &bytecode, &errors);
+    ok(hr == S_OK, "Cannot compile shader, hr %#lx.\n", hr);
+    ok(!!bytecode, "Compilation didn't produce any bytecode.\n");
+    if (errors)
+    {
+        trace("Compilation errors:\n%s\n", (char *)ID3D10Blob_GetBufferPointer(errors));
+        ID3D10Blob_Release(errors);
+    }
+
+    return bytecode;
+}
 
 static void queue_test(void (*test)(void))
 {
@@ -1487,6 +1506,20 @@ static void release_test_context_(unsigned int line, struct d3d10core_test_conte
 
     ref = ID3D10Device_Release(context->device);
     ok_(__FILE__, line)(!ref, "Device has %lu references left.\n", ref);
+}
+
+static ID3D10PixelShader *compile_ps(struct d3d10core_test_context *context, const char *source, const char *profile)
+{
+    ID3D10PixelShader *ps;
+    ID3D10Blob *bytecode;
+    HRESULT hr;
+
+    bytecode = compile_shader(source, strlen(source), profile);
+    hr = ID3D10Device_CreatePixelShader(context->device, ID3D10Blob_GetBufferPointer(bytecode),
+            ID3D10Blob_GetBufferSize(bytecode), &ps);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+    ID3D10Blob_Release(bytecode);
+    return ps;
 }
 
 static void clear_rtv(struct d3d10core_test_context *test_context, ID3D10RenderTargetView *rtv, const struct vec4 *v)
@@ -10954,36 +10987,46 @@ static void test_vs_input_relative_addressing(void)
 
 static void test_swapchain_formats(void)
 {
+    static const struct vec4 clear_color = {0.2f, 0.3f, 0.5f, 1.0f};    D3D10_RENDER_TARGET_VIEW_DESC rtv_desc;
     DXGI_SWAP_CHAIN_DESC swapchain_desc;
+    ID3D10Texture2D *backbuffer;
+    ID3D10RenderTargetView *rtv;
     IDXGISwapChain *swapchain;
     IDXGIDevice *dxgi_device;
+    HRESULT hr, expected_hr;
     IDXGIAdapter *adapter;
     IDXGIFactory *factory;
     ID3D10Device *device;
     unsigned int i;
     ULONG refcount;
-    HRESULT hr;
-
-    if (!(device = create_device()))
-    {
-        skip("Failed to create device.\n");
-        return;
-    }
+    COLORREF color;
+    RECT rect;
+    HDC dc;
 
     swapchain_desc.BufferDesc.Width = 800;
     swapchain_desc.BufferDesc.Height = 600;
-    swapchain_desc.BufferDesc.RefreshRate.Numerator = 0;
-    swapchain_desc.BufferDesc.RefreshRate.Denominator = 0;
+    swapchain_desc.BufferDesc.RefreshRate.Numerator = 60;
+    swapchain_desc.BufferDesc.RefreshRate.Denominator = 60;
     swapchain_desc.BufferDesc.ScanlineOrdering = DXGI_MODE_SCANLINE_ORDER_UNSPECIFIED;
     swapchain_desc.BufferDesc.Scaling = DXGI_MODE_SCALING_UNSPECIFIED;
     swapchain_desc.SampleDesc.Count = 1;
     swapchain_desc.SampleDesc.Quality = 0;
     swapchain_desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
     swapchain_desc.BufferCount = 1;
-    swapchain_desc.OutputWindow = CreateWindowA("static", "d3d10core_test", 0, 0, 0, 0, 0, 0, 0, 0, 0);
     swapchain_desc.Windowed = TRUE;
     swapchain_desc.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
     swapchain_desc.Flags = 0;
+
+    SetRect(&rect, 0, 0, swapchain_desc.BufferDesc.Width, swapchain_desc.BufferDesc.Height);
+    AdjustWindowRect(&rect, WS_OVERLAPPEDWINDOW | WS_VISIBLE, FALSE);
+    swapchain_desc.OutputWindow = CreateWindowA("static", "d3d10core_test", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+            0, 0, rect.right - rect.left, rect.bottom - rect.top, NULL, NULL, NULL, NULL);
+
+    if (!(device = create_device()))
+    {
+        skip("Failed to create device.\n");
+        return;
+    }
 
     hr = ID3D10Device_QueryInterface(device, &IID_IDXGIDevice, (void **)&dxgi_device);
     ok(SUCCEEDED(hr), "Failed to query IDXGIDevice, hr %#lx.\n", hr);
@@ -11002,12 +11045,98 @@ static void test_swapchain_formats(void)
 
     for (i = 0; i < ARRAY_SIZE(display_format_support); ++i)
     {
-        if (display_format_support[i].optional)
+        DXGI_FORMAT format = display_format_support[i].format;
+        BOOL todo = FALSE;
+
+        swapchain_desc.BufferDesc.Format = format;
+        hr = IDXGIFactory_CreateSwapChain(factory, (IUnknown *)device, &swapchain_desc, &swapchain);
+
+        if (!display_format_support[i].optional)
+        {
+            expected_hr = S_OK;
+            if (format == DXGI_FORMAT_R10G10B10_XR_BIAS_A2_UNORM)
+                todo = TRUE;
+        }
+        else if (FAILED(hr))
+        {
+            continue;
+        }
+        else
+        {
+            expected_hr = S_OK;
+        }
+
+        todo_wine_if(todo)
+            ok(hr == expected_hr || broken(hr == E_OUTOFMEMORY),
+                    "Got hr %#lx, expected %#lx (format %#x).\n",
+                    hr, expected_hr, format);
+
+        if (FAILED(hr))
             continue;
 
-        swapchain_desc.BufferDesc.Format = display_format_support[i].format;
-        hr = IDXGIFactory_CreateSwapChain(factory, (IUnknown *)device, &swapchain_desc, &swapchain);
-        ok(hr == S_OK, "Got unexpected hr %#lx for format %#x.\n", hr, display_format_support[i].format);
+        hr = IDXGISwapChain_GetBuffer(swapchain, 0, &IID_ID3D10Texture2D, (void **)&backbuffer);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+
+        switch (format)
+        {
+            case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+                rtv_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+                break;
+            case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+                rtv_desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+                break;
+
+            default:
+                rtv_desc.Format = format;
+        }
+        rtv_desc.ViewDimension = D3D10_RTV_DIMENSION_TEXTURE2D;
+        rtv_desc.Texture2D.MipSlice = 0;
+        hr = ID3D10Device_CreateRenderTargetView(device, (ID3D10Resource *)backbuffer,
+                &rtv_desc, &rtv);
+        /* DXGI_FORMAT_R10G10B10_XR_BIAS_A2_UNORM can't create RTVs */
+        if (SUCCEEDED(hr))
+        {
+            ID3D10Device_ClearRenderTargetView(device, rtv, (const float *)&clear_color);
+
+            IDXGISwapChain_Present(swapchain, 0, 0);
+
+            refcount = ID3D10RenderTargetView_Release(rtv);
+            ok(!refcount, "RTV has %lu references left.\n", refcount);
+
+            /* Reading from the Window is supposed to be more reliable at least on Windows, but
+             * fails on Wine. */
+            dc = GetDC(swapchain_desc.OutputWindow);
+            color = GetPixel(dc, 100, 100);
+            ReleaseDC(swapchain_desc.OutputWindow, dc);
+            if (compare_color(color, 0, 0) || compare_color(color & 0x00ffffff, 0x00ffffff, 0))
+            {
+                /* Try to read from the screen if reading the window returned obvious garbage. */
+                POINT p = {100, 100};
+                MapWindowPoints(swapchain_desc.OutputWindow, NULL, &p, 1);
+                dc = GetDC(NULL);
+                color = GetPixel(dc, p.x, p.y);
+                ReleaseDC(NULL, dc);
+            }
+            if (format == DXGI_FORMAT_R16G16B16A16_FLOAT)
+            {
+                /* This is todo because Wine doesn't implement the sRGB conversion for float back
+                 * buffers. */
+                todo_wine ok(compare_color(color, 0x00bc957c, 1), "Got unexpected color %#lx, format %#x\n",
+                        color, format);
+            }
+            else
+            {
+                /* Depending on the test system the readback from the screen may fail and return 0,
+                 * 0x00ffffff, 0xffffffff or an outright random number. On some systems it succeeds,
+                 * so we can't make it unconditionally todo_wine. */
+                todo_wine_if(!compare_color(color, 0x00804d33, 1))
+                    ok(compare_color(color, 0x00804d33, 1), "Got unexpected color %#lx, format %#x\n",
+                            color, format);
+            }
+        }
+
+        refcount = ID3D10Texture2D_Release(backbuffer);
+        ok(!refcount, "Backbuffer has %lu references left.\n", refcount);
         refcount = IDXGISwapChain_Release(swapchain);
         ok(!refcount, "Swapchain has %lu references left.\n", refcount);
     }
@@ -11301,7 +11430,7 @@ static void test_swapchain_flip(void)
     {
         ID3D10Device_ClearRenderTargetView(device, backbuffer_1_rtv_srgb, grey);
         color = get_texture_color(backbuffer_0, 320, 240); /* grey */
-        todo_wine ok(compare_color(color, 0x80bcbcbc, 1), "Got unexpected srgb color 0x%08x.\n", color);
+        ok(compare_color(color, 0x80bcbcbc, 1), "Got unexpected srgb color 0x%08x.\n", color);
         ID3D10RenderTargetView_Release(backbuffer_1_rtv_srgb);
     }
 
@@ -19672,6 +19801,176 @@ static void test_vertex_formats(void)
     release_test_context(&test_context);
 }
 
+static void test_shared_resource(void)
+{
+    static const UINT tests[] =
+    {
+        0,
+        D3D10_RESOURCE_MISC_SHARED,
+        D3D10_RESOURCE_MISC_SHARED_KEYEDMUTEX,
+        D3D10_RESOURCE_MISC_SHARED_KEYEDMUTEX | D3D10_RESOURCE_MISC_SHARED,
+    };
+    D3D10_TEXTURE2D_DESC desc, ret_desc, staging_desc;
+    struct d3d10core_test_context test_context;
+    ID3D10Texture2D *tex, *tex2, *copy_src;
+    D3D10_SUBRESOURCE_DATA initial_data;
+    ID3D10ShaderResourceView *srv;
+    ID3D10PixelShader *ps = NULL;
+    IDXGIKeyedMutex *keyed_mutex;
+    struct resource_readback rb;
+    ID3D10Device *device;
+    IDXGIResource1 *res1;
+    IDXGIResource *res;
+    unsigned int test;
+    uint32_t *data;
+    HANDLE handle;
+    HANDLE h, h2;
+    HRESULT hr;
+    BOOL bret;
+
+    static const char ps_code[] =
+        "Texture2D t;\n"
+        "SamplerState s;\n"
+        "\n"
+        "float4 main(float4 position : SV_POSITION) : SV_Target\n"
+        "{\n"
+        "    return t.Sample(s, float2(position.x / 640.0, position.y / 480.0));\n"
+        "}";
+
+    if (!init_test_context(&test_context))
+        return;
+    device = test_context.device;
+
+    ps = compile_ps(&test_context, ps_code, "ps_4_0");
+    ID3D10Device_PSSetShader(device, ps);
+
+    memset(&desc, 0, sizeof(desc));
+    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.Width = 640;
+    desc.Height = 480;
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D10_USAGE_DEFAULT;
+    desc.BindFlags = D3D10_BIND_SHADER_RESOURCE;
+
+    data = malloc(desc.Width * desc.Height * 4);
+    for (unsigned int i = 0; i < desc.Width * desc.Height; ++i)
+        data[i] = i;
+    initial_data.pSysMem = data;
+    initial_data.SysMemPitch = desc.Width * 4;
+    initial_data.SysMemSlicePitch = desc.Width * desc.Height * 4;
+
+    staging_desc = desc;
+    staging_desc.Usage = D3D10_USAGE_STAGING;
+    staging_desc.BindFlags = 0;
+    staging_desc.CPUAccessFlags = D3D10_CPU_ACCESS_WRITE | D3D10_CPU_ACCESS_READ;
+    hr = ID3D10Device_CreateTexture2D(device, &staging_desc, &initial_data, &copy_src);
+    ok(hr == S_OK, "Got hr %#lx.\n", hr);
+
+    for (test = 0; test < ARRAY_SIZE(tests); ++test)
+    {
+        handle = NULL;
+        tex = NULL;
+        res = NULL;
+        res1 = NULL;
+        keyed_mutex = NULL;
+
+        desc.MiscFlags = tests[test];
+        winetest_push_context("MiscFlags %#x", tests[test]);
+
+        hr = ID3D10Device_CreateTexture2D(device, &desc, NULL, &tex);
+        /* The flag exists in the header, but apparently was never hooked up.
+         * No driver supports it, even when they support it for d3d11. */
+        if (desc.MiscFlags & D3D10_RESOURCE_MISC_SHARED_KEYEDMUTEX)
+            todo_wine_if (desc.MiscFlags == D3D10_RESOURCE_MISC_SHARED_KEYEDMUTEX)
+                ok(hr == E_INVALIDARG, "got %#lx.\n", hr);
+        else
+            ok(hr == S_OK || broken(hr == E_OUTOFMEMORY) /* software device before Win8 */, "got %#lx.\n", hr);
+        if (FAILED(hr))
+            goto test_done;
+
+        hr = ID3D10Texture2D_QueryInterface(tex, &IID_IDXGIKeyedMutex, (void **)&keyed_mutex);
+        ok(hr == E_NOINTERFACE, "got %#lx.\n", hr);
+
+        hr = ID3D10Texture2D_QueryInterface(tex, &IID_IDXGIResource, (void **)&res);
+        ok(hr == S_OK, "got %#lx.\n", hr);
+        hr = ID3D10Texture2D_QueryInterface(tex, &IID_IDXGIResource1, (void **)&res1);
+        ok(hr == S_OK, "got %#lx.\n", hr);
+
+        h = (HANDLE)0xdeadbeef;
+        hr = IDXGIResource_GetSharedHandle(res, &h);
+        todo_wine ok(hr == S_OK, "got %#lx.\n", hr);
+        if (FAILED(hr))
+            goto test_done;
+        if (desc.MiscFlags)
+            ok((ULONG_PTR)h & 0xc0000000, "wrong handle %p.\n", h);
+        else
+            todo_wine ok(!h, "got %p.\n", h);
+        handle = h;
+
+        h = (HANDLE)0xdeadbeef;
+        hr = IDXGIResource1_CreateSharedHandle(res1, NULL,
+                GENERIC_ALL | DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE, NULL, &h);
+        ok(hr == E_INVALIDARG || broken(hr == E_NOTIMPL) /* Win7 software device */, "got %#lx.\n", hr);
+        ok(!h || broken(h == (HANDLE)0xdeadbeef) /* Win7 software device */, "got %p.\n", h);
+
+        if (!desc.MiscFlags)
+            goto test_done;
+
+        bret = DuplicateHandle(GetCurrentProcess(), h, GetCurrentProcess(), &h2, 0, FALSE, DUPLICATE_SAME_ACCESS);
+        ok(!bret && GetLastError() == ERROR_INVALID_HANDLE, "got bret %d, err %lu.\n", bret, GetLastError());
+
+        hr = ID3D10Device_OpenSharedResource(device, handle, &IID_ID3D10Texture2D, (void **)&tex2);
+        ok(hr == S_OK, "got %#lx.\n", hr);
+
+        memset(&ret_desc, 0xcc, sizeof(ret_desc));
+        ID3D10Texture2D_GetDesc(tex, &ret_desc);
+        ok(ret_desc.Width == 640, "Got width %u.\n", ret_desc.Width);
+        ok(ret_desc.Height == 480, "Got height %u.\n", ret_desc.Height);
+        ok(ret_desc.MipLevels == 1, "Got %u levels.\n", ret_desc.MipLevels);
+        ok(ret_desc.ArraySize == 1, "Got %u layers.\n", ret_desc.ArraySize);
+        ok(ret_desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM, "Got format %#x.\n", ret_desc.Format);
+        ok(ret_desc.SampleDesc.Count == 1, "Got %u samples.\n", ret_desc.SampleDesc.Count);
+        ok(!ret_desc.SampleDesc.Quality, "Got sample quality %u.\n", ret_desc.SampleDesc.Quality);
+        ok(ret_desc.BindFlags == D3D11_BIND_SHADER_RESOURCE, "Got bind flags %#x.\n", ret_desc.BindFlags);
+        ok(!ret_desc.CPUAccessFlags, "Got CPU access flags %#x.\n", ret_desc.CPUAccessFlags);
+        ok(ret_desc.MiscFlags == desc.MiscFlags, "Got misc flags %#x.\n", ret_desc.MiscFlags);
+
+        hr = ID3D10Device_CreateShaderResourceView(device, (ID3D10Resource *)tex2, NULL, &srv);
+        ok(hr == S_OK, "Got %#lx.\n", hr);
+        ID3D10Device_PSSetShaderResources(device, 0, 1, &srv);
+
+        ID3D10Device_CopyResource(device, (ID3D10Resource *)tex, (ID3D10Resource *)copy_src);
+        ID3D10Device_Flush(device);
+        draw_quad(&test_context);
+
+        get_texture_readback(test_context.backbuffer, 0, &rb);
+        ok(rb.map_desc.RowPitch == desc.Width * 4, "Got unexpected row pitch %u.\n", rb.map_desc.RowPitch);
+        ok(!memcmp(rb.map_desc.pData, data, desc.Width * desc.Height * 4), "Texture contents didn't match.\n");
+        release_resource_readback(&rb);
+
+        ID3D10ShaderResourceView_Release(srv);
+        ID3D10Texture2D_Release(tex2);
+
+        bret = CloseHandle(handle);
+        ok(!bret && GetLastError() == ERROR_INVALID_HANDLE, "got bret %d, err %lu.\n", bret, GetLastError());
+
+test_done:
+        if (res)
+            IDXGIResource_Release(res);
+        if (tex)
+            ID3D10Texture2D_Release(tex);
+        if (res1)
+            IDXGIResource1_Release(res1);
+        winetest_pop_context();
+    }
+
+    ID3D10Texture2D_Release(copy_src);
+    ID3D10PixelShader_Release(ps);
+    release_test_context(&test_context);
+}
+
 /* This is a regression test for a specific code path triggered by
  * "Sonic Colors: Ultimate" and "My Place".
  *
@@ -19779,6 +20078,66 @@ static void test_clear_after_draw(void)
     release_test_context(&test_context);
 }
 
+static void test_srgb_copy(void)
+{
+    ID3D10Texture2D *src_rgb, *src_srgb, *dst_rgb, *dst_srgb;
+    struct d3d10core_test_context test_context;
+    D3D10_TEXTURE2D_DESC texture_desc;
+    D3D10_SUBRESOURCE_DATA data;
+    ID3D10Device *device;
+    HRESULT hr;
+
+    static const unsigned int init_data = 0x11223344;
+
+    if (!init_test_context(&test_context))
+        return;
+
+    device = test_context.device;
+
+    texture_desc.Width = 1;
+    texture_desc.Height = 1;
+    texture_desc.MipLevels = 1;
+    texture_desc.ArraySize = 1;
+    texture_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    texture_desc.SampleDesc.Count = 1;
+    texture_desc.SampleDesc.Quality = 0;
+    texture_desc.Usage = D3D10_USAGE_DEFAULT;
+    texture_desc.BindFlags = D3D10_BIND_SHADER_RESOURCE | D3D10_BIND_RENDER_TARGET;
+    texture_desc.CPUAccessFlags = 0;
+    texture_desc.MiscFlags = 0;
+
+    data.pSysMem = &init_data;
+    data.SysMemPitch = texture_desc.Width * sizeof(init_data);
+    data.SysMemSlicePitch = texture_desc.Height * data.SysMemPitch;
+
+    hr = ID3D10Device_CreateTexture2D(device, &texture_desc, &data, &src_rgb);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = ID3D10Device_CreateTexture2D(device, &texture_desc, NULL, &dst_rgb);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+
+    texture_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+    hr = ID3D10Device_CreateTexture2D(device, &texture_desc, &data, &src_srgb);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    hr = ID3D10Device_CreateTexture2D(device, &texture_desc, NULL, &dst_srgb);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+
+    ID3D10Device_CopyResource(device, (ID3D10Resource *)dst_rgb, (ID3D10Resource *)src_rgb);
+    ID3D10Device_CopyResource(device, (ID3D10Resource *)dst_srgb, (ID3D10Resource *)src_rgb);
+    check_texture_color(dst_rgb, 0x10223344, 1);
+    check_texture_color(dst_srgb, 0x10223344, 1);
+    ID3D10Device_CopyResource(device, (ID3D10Resource*)dst_rgb, (ID3D10Resource*)src_srgb);
+    ID3D10Device_CopyResource(device, (ID3D10Resource*)dst_srgb, (ID3D10Resource*)src_srgb);
+    check_texture_color(dst_rgb, 0x10223344, 1);
+    check_texture_color(dst_srgb, 0x10223344, 1);
+
+    ID3D10Texture2D_Release(src_rgb);
+    ID3D10Texture2D_Release(dst_rgb);
+    ID3D10Texture2D_Release(src_srgb);
+    ID3D10Texture2D_Release(dst_srgb);
+
+    release_test_context(&test_context);
+}
+
 START_TEST(d3d10core)
 {
     unsigned int argc, i;
@@ -19862,7 +20221,6 @@ START_TEST(d3d10core)
     queue_test(test_check_multisample_quality_levels);
     queue_test(test_cb_relative_addressing);
     queue_test(test_vs_input_relative_addressing);
-    queue_test(test_swapchain_formats);
     queue_test(test_swapchain_views);
     queue_test(test_swapchain_flip);
     queue_test(test_clear_render_target_view_1d);
@@ -19922,10 +20280,15 @@ START_TEST(d3d10core)
     queue_test(test_rtv_depth_slice);
     queue_test(test_stencil_only_write_after_clear);
     queue_test(test_vertex_formats);
+    queue_test(test_shared_resource);
     queue_test(test_layered_rtv_mismatch);
     queue_test(test_clear_after_draw);
+    queue_test(test_srgb_copy);
 
     run_queued_tests();
+
+    /* This test reads back from the screen. */
+    test_swapchain_formats();
 
     /* There should be no reason these tests can't be run in parallel with the
      * others, yet they randomly fail or crash when doing so.

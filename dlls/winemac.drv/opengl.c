@@ -28,6 +28,8 @@
 
 #include <dlfcn.h>
 
+#include <CoreVideo/CoreVideo.h>
+
 WINE_DEFAULT_DEBUG_CHANNEL(wgl);
 
 struct gl_info {
@@ -2261,9 +2263,59 @@ static D3DKMT_HANDLE macdrv_texture_export(GLuint texture, D3DKMT_HANDLE *global
     return 0;
 }
 
+/* use NtGdiDdDDIEscape as a reference for third-party libraries and to avoid dead code */
+static D3DKMT_FD_DESC_WINE get_d3dkmt_fd_desc( D3DKMT_HANDLE local )
+{
+    D3DKMT_ESCAPE escape = { .Type = D3DKMT_ESCAPE_GET_FD_DESC_WINE, .hContext = local };
+    D3DKMT_FD_DESC_WINE desc;
+
+    escape.PrivateDriverDataSize = sizeof(desc);
+    escape.pPrivateDriverData = (void *)&desc;
+    NtGdiDdDDIEscape( &escape );
+    return desc;
+}
+
+/* use NtGdiDdDDIEscape as a reference for third-party libraries and to avoid dead code */
+static mach_port_t get_d3dkmt_mach_port( D3DKMT_HANDLE local )
+{
+    D3DKMT_ESCAPE escape = { .Type = D3DKMT_ESCAPE_GET_MACH_PORT_WINE, .hContext = local };
+    mach_port_t port;
+
+    escape.PrivateDriverDataSize = sizeof(port);
+    escape.pPrivateDriverData = (void *)&port;
+    return NtGdiDdDDIEscape( &escape ) ? 0 : port;
+}
+
 static BOOL macdrv_texture_import(GLuint texture, D3DKMT_HANDLE local, SIZE size)
 {
-    return FALSE;
+    D3DKMT_FD_DESC_WINE desc = get_d3dkmt_fd_desc( local );
+    IOSurfaceRef surface;
+    mach_port_t port;
+    BOOL ret = FALSE;
+    CGError err;
+
+    TRACE( "local %#x size %s texture %#x\n", local, debugstr_size( &size ), texture );
+
+    if (desc.Type != D3DKMT_MACH_PORT_WINE) return FALSE;
+    if ((port = get_d3dkmt_mach_port( local )) == -1) return FALSE;
+    if (!(surface = IOSurfaceLookupFromMachPort( port ))) goto failed;
+
+    if (desc.Format != kCVPixelFormatType_32BGRA) FIXME( "Unsupported texture format %#x\n", desc.Format );
+    if (desc.Levels != 1) FIXME( "Unsupported texture levels %#x\n", desc.Levels );
+    if (desc.Plane) FIXME( "Unsupported texture plane %#x\n", desc.Plane );
+
+    funcs->p_glBindTexture( GL_TEXTURE_RECTANGLE_ARB, texture );
+    err = CGLTexImageIOSurface2D( CGLGetCurrentContext(), GL_TEXTURE_RECTANGLE_ARB, GL_RGBA, size.cx,
+                                  size.cy, GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, surface, 0 );
+    if (!(ret = err == kCGLNoError)) ERR( "CGLTexImageIOSurface2D returned %d %s\n", err, CGLErrorString( err ) );
+    funcs->p_glTexParameteri( GL_TEXTURE_RECTANGLE_ARB, GL_TEXTURE_MAX_LEVEL, 0 );
+
+    TRACE( "surface %p exported to opengl texture %#x\n", surface, texture );
+    CFRelease( surface );
+
+failed:
+    mach_port_deallocate( mach_task_self(), port );
+    return ret;
 }
 
 static BOOL macdrv_cleanup_thread(void)
@@ -2300,3 +2352,30 @@ static const struct opengl_drawable_funcs macdrv_surface_funcs =
     .flush = macdrv_surface_flush,
     .swap = macdrv_surface_swap,
 };
+
+D3DKMT_HANDLE macdrv_CreateD3DKMTResource( D3DDDIFORMAT format, SIZE size, D3DKMT_HANDLE *global )
+{
+    struct fd_desc desc = { .type = FD_MACH_PORT };
+    IOSurfaceRef surface;
+    D3DKMT_HANDLE local;
+    mach_port_t port;
+
+    if (format != D3DDDIFMT_X8R8G8B8) FIXME( "Unsupported format %#x\n", format );
+
+    if (!(surface = create_io_surface( size.cx, size.cy ))) return 0;
+    port = IOSurfaceCreateMachPort( surface );
+    CFRelease( surface );
+
+    desc.format = kCVPixelFormatType_32BGRA;
+    desc.mach_port.plane = 0;
+    desc.mach_port.width = size.cx;
+    desc.mach_port.height = size.cy;
+    desc.mach_port.levels = 1;
+
+    local = d3dkmt_create_resource( port, desc, global );
+    mach_port_deallocate( mach_task_self(), port );
+
+    TRACE( "Created d3dkmt resource %#x/%#x with format %#x size %s\n", local, *global, format,
+           debugstr_size( &size ) );
+    return local;
+}

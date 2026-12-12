@@ -42,9 +42,7 @@
 #include <sys/resource.h>
 #endif
 #ifdef __APPLE__
-#include <mach/mach_init.h>
 #include <mach/mach_time.h>
-#include <mach/mach_port.h>
 #include <mach/thread_act.h>
 #endif
 
@@ -250,7 +248,7 @@ static void apply_thread_priority( struct thread *thread )
     int throughput_qos, latency_qos;
     struct thread_extended_policy thread_extended_policy;
     struct thread_precedence_policy thread_precedence_policy;
-    mach_port_t thread_port, process_port = thread->process->trace_data;
+    mach_port_t thread_port, process_port = thread->process->process_port;
     int effective_priority = get_effective_thread_priority( thread );
 
     if (!process_port) return;
@@ -396,6 +394,7 @@ static inline void init_thread_structure( struct thread *thread )
 
     for (i = 0; i < MAX_INFLIGHT_FDS; i++)
         thread->inflight[i].server = thread->inflight[i].client = -1;
+    memset( thread->inflight_ports, 0, sizeof(thread->inflight_ports) );
 }
 
 static inline int is_thread_suspended( struct thread *thread )
@@ -596,6 +595,7 @@ static void cleanup_thread( struct thread *thread )
             thread->inflight[i].client = thread->inflight[i].server = -1;
         }
     }
+    thread_clear_mach_ports( thread );
     free( thread->desc );
     thread->req_data = NULL;
     thread->reply_data = NULL;

@@ -1480,17 +1480,57 @@ static int server_connect(void)
 #include <servers/bootstrap.h>
 
 extern NTSTATUS apple_spawn_main_thread(void);
+static mach_port_t wineserver_port; /* port to send mach messages to wineserver */
+static mach_port_t message_port; /* port to receive mach messages from wineserver */
+static pthread_mutex_t mach_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+static void send_mach_port( mach_port_t port, obj_handle_t handle )
+{
+    struct
+    {
+        mach_msg_header_t           header;
+        obj_handle_t                handle;
+        unsigned int                tid;
+    } msg;
+    mach_msg_return_t ret;
+
+    msg.header.msgh_bits        = MACH_MSGH_BITS_SET_PORTS(MACH_MSG_TYPE_COPY_SEND, MACH_MSG_TYPE_COPY_SEND, 0);
+    msg.header.msgh_size        = sizeof(msg);
+    msg.header.msgh_remote_port = wineserver_port;
+    msg.header.msgh_local_port  = port;
+    msg.handle = handle;
+    msg.tid = GetCurrentThreadId();
+
+    if ((ret = mach_msg_send( &msg.header ))) server_protocol_error( "mach_msg_send failed: 0x%08x\n", ret );
+}
+
+static mach_port_t receive_mach_port( obj_handle_t *handle )
+{
+    struct
+    {
+        mach_msg_header_t           header;
+        obj_handle_t                handle;
+        mach_msg_trailer_t          trailer;
+    } msg;
+    mach_msg_return_t ret;
+
+    msg.header.msgh_bits        = 0;
+    msg.header.msgh_size        = sizeof(msg);
+    msg.header.msgh_remote_port = MACH_PORT_NULL;
+    msg.header.msgh_local_port  = message_port;
+
+    if ((ret = mach_msg_receive( &msg.header )) != MACH_MSG_SUCCESS || msg.header.msgh_size != offsetof(typeof(msg), trailer))
+        fatal_error( "mach_msg_receive failed: 0x%08x, size %#x\n", ret, msg.header.msgh_size );
+
+    *handle = msg.handle;
+    return MACH_PORT_VALID(msg.header.msgh_remote_port) ? msg.header.msgh_remote_port : MACH_PORT_NULL;
+}
 
 /* send our task port to the server */
-static void send_server_task_port(void)
+static void init_wineserver_port(void)
 {
-    mach_port_t bootstrap_port, wineserver_port;
-    mach_msg_return_t mret;
+    mach_port_t bootstrap_port;
     kern_return_t kret;
-
-    struct {
-        mach_msg_header_t           header;
-    } msg;
 
     if (task_get_bootstrap_port(mach_task_self(), &bootstrap_port) != KERN_SUCCESS) return;
 
@@ -1506,17 +1546,68 @@ static void send_server_task_port(void)
 
     mach_port_deallocate(mach_task_self(), bootstrap_port);
 
-    msg.header.msgh_bits        = MACH_MSGH_BITS_SET_PORTS(MACH_MSG_TYPE_COPY_SEND, MACH_MSG_TYPE_COPY_SEND, 0);
-    msg.header.msgh_size        = sizeof(msg);
-    msg.header.msgh_remote_port = wineserver_port;
-    msg.header.msgh_local_port  = mach_task_self();
+    if (mach_port_allocate( mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &message_port ) != KERN_SUCCESS)
+        fatal_error( "Can't allocate port\n" );
+    if (mach_port_insert_right( mach_task_self(), message_port, message_port,
+                                MACH_MSG_TYPE_MAKE_SEND ) != KERN_SUCCESS)
+        fatal_error( "Error inserting rights\n" );
 
-    mret = mach_msg_send(&msg.header);
-    if (mret != MACH_MSG_SUCCESS)
-        server_protocol_error( "mach_msg_send failed: 0x%08x\n", mret );
-
-    mach_port_deallocate(mach_task_self(), wineserver_port);
+    send_mach_port( mach_task_self(), 1 );
+    send_mach_port( message_port, 2 );
 }
+
+/***********************************************************************
+ *           wine_server_send_mach_port
+ *
+ * Send a mach port to the server.
+ */
+void wine_server_send_mach_port( mach_port_t port )
+{
+    send_mach_port( port, port );
+}
+
+/***********************************************************************
+ *           wine_server_handle_to_mach_port
+ *
+ * Retrieve the mach port corresponding to a file handle.
+ */
+NTSTATUS wine_server_handle_to_mach_port( HANDLE handle, unsigned int wanted_access, mach_port_t *mach_port )
+{
+    unsigned int access = 0;
+    obj_handle_t token;
+    mach_port_t port;
+    sigset_t sigset;
+    NTSTATUS ret;
+
+    wanted_access &= FILE_READ_DATA | FILE_WRITE_DATA | FILE_APPEND_DATA;
+
+    server_enter_uninterrupted_section( &mach_mutex, &sigset );
+
+    SERVER_START_REQ( get_handle_mach_port )
+    {
+        req->handle = wine_server_obj_handle( handle );
+        if (!(ret = wine_server_call( req )))
+        {
+            access = reply->access;
+            if ((port = receive_mach_port( &token )))
+                assert( wine_server_ptr_handle( token ) == handle );
+            else
+                ret = STATUS_TOO_MANY_OPENED_FILES;
+        }
+    }
+    SERVER_END_REQ;
+
+    server_leave_uninterrupted_section( &mach_mutex, &sigset );
+
+    if (!ret && ((access & wanted_access) != wanted_access))
+    {
+        ret = STATUS_ACCESS_DENIED;
+        mach_port_deallocate( mach_task_self(), port );
+    }
+    if (!ret) *mach_port = port;
+    return ret;
+}
+
 #endif  /* __APPLE__ */
 
 
@@ -1745,7 +1836,7 @@ void server_init_process_done(void)
     close( initial_cwd );
 
 #ifdef __APPLE__
-    send_server_task_port();
+    init_wineserver_port();
     if ((status = apple_spawn_main_thread()))
         ERR("Failed to spawn main thread, status %x\n", status);
 #endif

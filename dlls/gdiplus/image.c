@@ -4249,6 +4249,7 @@ static GpStatus decode_image_png(IStream* stream, GpImage **image)
         if (hr == S_OK)
         {
             if (IsEqualGUID(&format, &GUID_WICPixelFormat8bppGray) ||
+                IsEqualGUID(&format, &GUID_WICPixelFormat48bppRGB) ||
                 IsEqualGUID(&format, &GUID_WICPixelFormat64bppRGBA))
                 force_conversion = TRUE;
             else if ((IsEqualGUID(&format, &GUID_WICPixelFormat8bppIndexed) ||
@@ -5477,6 +5478,17 @@ GpStatus WINGDIPAPI GdipGetImageEncoders(UINT numEncoders, UINT size, ImageCodec
     if (encoder_count < numEncoders) return GenericError;
 
     return Ok;
+}
+
+GpStatus WINGDIPAPI GdipGetEncoderParameterList(GpImage *image, const CLSID *encoder, UINT size,
+        EncoderParameters *params)
+{
+    FIXME("(%p, %s, %u, %p): stub\n", image, debugstr_guid(encoder), size, params);
+
+    if (!image || !encoder)
+        return InvalidParameter;
+
+    return NotImplemented;
 }
 
 GpStatus WINGDIPAPI GdipGetEncoderParameterListSize(GpImage *image,

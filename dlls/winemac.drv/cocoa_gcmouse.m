@@ -18,74 +18,42 @@
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
  */
 
+#import "config.h"
+#import "macdrv.h"
+
+#include <AvailabilityMacros.h>
+#ifdef MAC_OS_VERSION_11_0
 #import <AppKit/AppKit.h>
 #import <GameController/GameController.h>
 
-#include "macdrv_cocoa.h"
-#import "cocoa_app.h"
-#import "cocoa_event.h"
-#import "cocoa_window.h"
 
-#pragma GCC diagnostic ignored "-Wdeclaration-after-statement"
-
-
-static NSMutableSet *configured_mice;
-static dispatch_queue_t gcmouse_queue;
-static BOOL observing_mice;
-static bool gcmouse_active;
-
-
-@interface WineApplicationController (GCMouseAccess)
-
-    - (WineWindow *) mouseCaptureWindow;
-
-@end
-
-
-@interface WineApplicationController (GCMouseNotifications)
-
-    - (void) gcmouseDidConnect:(NSNotification *)notification;
-    - (void) gcmouseDidDisconnect:(NSNotification *)notification;
-
-@end
-
-
-static void post_mouse_movement(float delta_x, float delta_y)
-{
-    WineApplicationController *controller;
-    WineWindow *window;
-    macdrv_event *event;
-
-    if (!macdrv_gcmouse_input_active() || !NSApp || (!delta_x && !delta_y)) return;
-
-    controller = [WineApplicationController sharedController];
-    window = [controller mouseCaptureWindow] ?: [controller frontWineWindow];
-    if (!window) return;
-
-    event = macdrv_create_event(MOUSE_MOVED_RAW, window);
-    event->mouse_moved.x = delta_x;
-    event->mouse_moved.y = -delta_y;
-    event->mouse_moved.time_ms = [controller ticksForEventTime:[[NSProcessInfo processInfo] systemUptime]];
-    [window.queue postEvent:event];
-    macdrv_release_event(event);
-}
+static NSMutableSet<GCMouse *> *configured_mice;
 
 
 static void configure_mouse(GCMouse *mouse)
 {
+    __block float remainder_x = 0, remainder_y = 0;
     GCMouseInput *input;
 
     if (!mouse || [configured_mice containsObject:mouse]) return;
 
     if (!(input = [mouse mouseInput])) return;
 
-    [mouse setHandlerQueue:gcmouse_queue];
     [input setMouseMovedHandler:^(GCMouseInput *input, float delta_x, float delta_y) {
-        post_mouse_movement(delta_x, delta_y);
+        struct raw_mouse raw;
+
+        remainder_x += delta_x;
+        remainder_y -= delta_y;
+        raw.data[0].x = remainder_x;
+        raw.data[0].y = remainder_y;
+        remainder_x -= raw.data[0].x;
+        remainder_y -= raw.data[0].y;
+
+        raw.count = 1;
+        macdrv_send_mouse_input(NULL, 0, 0, 0, 0, NtGetTickCount(), &raw);
     }];
 
     [configured_mice addObject:mouse];
-    __atomic_store_n(&gcmouse_active, true, __ATOMIC_SEQ_CST);
 }
 
 
@@ -95,65 +63,52 @@ static void remove_mouse(GCMouse *mouse)
 
     [[mouse mouseInput] setMouseMovedHandler:nil];
     [configured_mice removeObject:mouse];
-    __atomic_store_n(&gcmouse_active, [configured_mice count] != 0, __ATOMIC_SEQ_CST);
 }
 
 
 static void start_gcmouse_input(void)
 {
     NSNotificationCenter *center;
-    WineApplicationController *controller;
     GCMouse *mouse;
-
-    if (!use_gcmouse) return;
-    if (observing_mice) return;
 
     if (@available(macOS 14.0, *))
     {
-        if (!NSClassFromString(@"GCMouse")) return;
-
         center = [NSNotificationCenter defaultCenter];
-        controller = [WineApplicationController sharedController];
-        gcmouse_queue = dispatch_queue_create("org.winehq.GCMouse", DISPATCH_QUEUE_SERIAL);
-        if (!gcmouse_queue) return;
-        dispatch_set_target_queue(gcmouse_queue,
-                                  dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0));
         configured_mice = [[NSMutableSet alloc] init];
-        observing_mice = TRUE;
 
-        [center addObserver:controller selector:@selector(gcmouseDidConnect:)
-                     name:GCMouseDidConnectNotification object:nil];
-        [center addObserver:controller selector:@selector(gcmouseDidDisconnect:)
-                     name:GCMouseDidDisconnectNotification object:nil];
+        [center addObserverForName:GCMouseDidConnectNotification
+                            object:nil
+                             queue:nil
+                        usingBlock:^(NSNotification *notification) {
+            configure_mouse([notification object]);
+        }];
+        [center addObserverForName:GCMouseDidDisconnectNotification
+                            object:nil
+                             queue:nil
+                        usingBlock:^(NSNotification *notification) {
+            remove_mouse([notification object]);
+        }];
 
         for (mouse in [GCMouse mice])
             configure_mouse(mouse);
     }
 }
 
-
-@implementation WineApplicationController (GCMouseNotifications)
-
-    - (void) gcmouseDidConnect:(NSNotification *)notification
-    {
-        configure_mouse([notification object]);
-    }
-
-    - (void) gcmouseDidDisconnect:(NSNotification *)notification
-    {
-        remove_mouse([notification object]);
-    }
-
-@end
-
+#endif
 
 void macdrv_start_gcmouse_input(void)
 {
-    OnMainThreadAsync(^{ start_gcmouse_input(); });
+#ifdef MAC_OS_VERSION_11_0
+    dispatch_async(dispatch_get_main_queue(), ^{ start_gcmouse_input(); });
+#endif
 }
 
 
 bool macdrv_gcmouse_input_active(void)
 {
-    return __atomic_load_n(&gcmouse_active, __ATOMIC_SEQ_CST);
+#ifdef MAC_OS_VERSION_11_0
+    return [configured_mice count] != 0;
+#else
+    return false;
+#endif
 }

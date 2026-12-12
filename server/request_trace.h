@@ -697,6 +697,16 @@ static void dump_get_handle_fd_reply( const struct get_handle_fd_reply *req )
     fprintf( stderr, ", options=%08x", req->options );
 }
 
+static void dump_get_handle_mach_port_request( const struct get_handle_mach_port_request *req )
+{
+    fprintf( stderr, " handle=%04x", req->handle );
+}
+
+static void dump_get_handle_mach_port_reply( const struct get_handle_mach_port_reply *req )
+{
+    fprintf( stderr, " access=%08x", req->access );
+}
+
 static void dump_get_directory_cache_entry_request( const struct get_directory_cache_entry_request *req )
 {
     fprintf( stderr, " handle=%04x", req->handle );
@@ -833,23 +843,6 @@ static void dump_socket_get_icmp_id_request( const struct socket_get_icmp_id_req
 static void dump_socket_get_icmp_id_reply( const struct socket_get_icmp_id_reply *req )
 {
     fprintf( stderr, " icmp_id=%04x", req->icmp_id );
-}
-
-static void dump_get_next_console_request_request( const struct get_next_console_request_request *req )
-{
-    fprintf( stderr, " handle=%04x", req->handle );
-    fprintf( stderr, ", signal=%d", req->signal );
-    fprintf( stderr, ", read=%d", req->read );
-    fprintf( stderr, ", status=%08x", req->status );
-    dump_varargs_bytes( ", out_data=", cur_size );
-}
-
-static void dump_get_next_console_request_reply( const struct get_next_console_request_reply *req )
-{
-    fprintf( stderr, " code=%08x", req->code );
-    fprintf( stderr, ", output=%08x", req->output );
-    fprintf( stderr, ", out_size=%u", req->out_size );
-    dump_varargs_bytes( ", in_data=", cur_size );
 }
 
 static void dump_read_directory_changes_request( const struct read_directory_changes_request *req )
@@ -2954,17 +2947,6 @@ static void dump_allocate_locally_unique_id_reply( const struct allocate_locally
     dump_luid( " luid=", &req->luid );
 }
 
-static void dump_create_device_manager_request( const struct create_device_manager_request *req )
-{
-    fprintf( stderr, " access=%08x", req->access );
-    fprintf( stderr, ", attributes=%08x", req->attributes );
-}
-
-static void dump_create_device_manager_reply( const struct create_device_manager_reply *req )
-{
-    fprintf( stderr, " handle=%04x", req->handle );
-}
-
 static void dump_create_device_request( const struct create_device_request *req )
 {
     fprintf( stderr, " rootdir=%04x", req->rootdir );
@@ -3634,6 +3616,7 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_alloc_file_handle_request,
     (dump_func)dump_get_handle_unix_name_request,
     (dump_func)dump_get_handle_fd_request,
+    (dump_func)dump_get_handle_mach_port_request,
     (dump_func)dump_get_directory_cache_entry_request,
     (dump_func)dump_flush_request,
     (dump_func)dump_get_file_info_request,
@@ -3646,7 +3629,6 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_socket_get_events_request,
     (dump_func)dump_socket_send_icmp_id_request,
     (dump_func)dump_socket_get_icmp_id_request,
-    (dump_func)dump_get_next_console_request_request,
     (dump_func)dump_read_directory_changes_request,
     (dump_func)dump_read_change_request,
     (dump_func)dump_unmount_device_request,
@@ -3836,7 +3818,6 @@ static const dump_func req_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_get_object_type_request,
     (dump_func)dump_get_object_types_request,
     (dump_func)dump_allocate_locally_unique_id_request,
-    (dump_func)dump_create_device_manager_request,
     (dump_func)dump_create_device_request,
     (dump_func)dump_delete_device_request,
     (dump_func)dump_get_next_device_request_request,
@@ -3951,6 +3932,7 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_alloc_file_handle_reply,
     (dump_func)dump_get_handle_unix_name_reply,
     (dump_func)dump_get_handle_fd_reply,
+    (dump_func)dump_get_handle_mach_port_reply,
     (dump_func)dump_get_directory_cache_entry_reply,
     (dump_func)dump_flush_reply,
     (dump_func)dump_get_file_info_reply,
@@ -3963,7 +3945,6 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_socket_get_events_reply,
     NULL,
     (dump_func)dump_socket_get_icmp_id_reply,
-    (dump_func)dump_get_next_console_request_reply,
     NULL,
     (dump_func)dump_read_change_reply,
     NULL,
@@ -4153,7 +4134,6 @@ static const dump_func reply_dumpers[REQ_NB_REQUESTS] =
     (dump_func)dump_get_object_type_reply,
     (dump_func)dump_get_object_types_reply,
     (dump_func)dump_allocate_locally_unique_id_reply,
-    (dump_func)dump_create_device_manager_reply,
     NULL,
     NULL,
     (dump_func)dump_get_next_device_request_reply,
@@ -4268,6 +4248,7 @@ static const char * const req_names[REQ_NB_REQUESTS] =
     "alloc_file_handle",
     "get_handle_unix_name",
     "get_handle_fd",
+    "get_handle_mach_port",
     "get_directory_cache_entry",
     "flush",
     "get_file_info",
@@ -4280,7 +4261,6 @@ static const char * const req_names[REQ_NB_REQUESTS] =
     "socket_get_events",
     "socket_send_icmp_id",
     "socket_get_icmp_id",
-    "get_next_console_request",
     "read_directory_changes",
     "read_change",
     "unmount_device",
@@ -4470,7 +4450,6 @@ static const char * const req_names[REQ_NB_REQUESTS] =
     "get_object_type",
     "get_object_types",
     "allocate_locally_unique_id",
-    "create_device_manager",
     "create_device",
     "delete_device",
     "get_next_device_request",

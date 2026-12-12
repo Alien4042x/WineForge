@@ -202,6 +202,7 @@ extern LRESULT macdrv_WindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
 extern BOOL macdrv_WindowPosChanging(HWND hwnd, UINT swp_flags, BOOL shaped, const struct window_rects *rects);
 extern BOOL macdrv_GetWindowStyleMasks(HWND hwnd, UINT style, UINT ex_style, UINT *style_mask, UINT *ex_style_mask);
 extern struct client_surface *macdrv_CreateClientSurface(HWND hwnd, int pixel_format, BOOL raw);
+extern D3DKMT_HANDLE macdrv_CreateD3DKMTResource(D3DDDIFORMAT format, SIZE size, D3DKMT_HANDLE *global);
 extern BOOL macdrv_CreateWindowSurface(HWND hwnd, BOOL layered, const RECT *surface_rect, struct window_surface **surface);
 extern void macdrv_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UINT swp_flags,
                                     const struct window_rects *new_rects, struct window_surface *surface);
@@ -232,6 +233,10 @@ extern pthread_mutex_t ime_composition_rect_mutex;
 extern CGRect ime_composition_rect;
 extern void macdrv_ime_set_text(HWND hwnd, CFStringRef text, bool complete,
                                 unsigned int cursor_begin, unsigned int cursor_end, void *update);
+
+/* surface.c */
+
+extern IOSurfaceRef create_io_surface(int width, int height);
 
 /* macdrv private window data */
 struct macdrv_win_data
@@ -291,9 +296,8 @@ extern bool query_resize_size(HWND hwnd, macdrv_query *query);
 extern bool query_resize_start(HWND hwnd);
 extern bool query_min_max_info(HWND hwnd);
 
-extern void macdrv_mouse_button(HWND hwnd, const macdrv_event *event);
-extern void macdrv_mouse_moved(HWND hwnd, const macdrv_event *event);
-extern void macdrv_mouse_scroll(HWND hwnd, const macdrv_event *event);
+extern void macdrv_send_mouse_input(HWND hwnd, UINT flags, int x, int y,
+                                    DWORD mouse_data, unsigned long time, const struct raw_mouse *raw);
 extern void macdrv_release_capture(HWND hwnd, const macdrv_event *event);
 
 extern void macdrv_compute_keyboard_layout(struct macdrv_thread_data *thread_data);

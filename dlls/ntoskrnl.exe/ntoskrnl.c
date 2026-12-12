@@ -114,19 +114,15 @@ struct wine_driver *get_driver( const WCHAR *name )
 static HANDLE get_device_manager(void)
 {
     static HANDLE device_manager;
-    HANDLE handle = 0, ret = device_manager;
+    UNICODE_STRING name = RTL_CONSTANT_STRING( L"\\Device\\DeviceManager" );
+    OBJECT_ATTRIBUTES attr;
+    IO_STATUS_BLOCK io;
+    HANDLE handle, ret = device_manager;
 
     if (!ret)
     {
-        SERVER_START_REQ( create_device_manager )
-        {
-            req->access     = SYNCHRONIZE;
-            req->attributes = 0;
-            if (!wine_server_call( req )) handle = wine_server_ptr_handle( reply->handle );
-        }
-        SERVER_END_REQ;
-
-        if (!handle)
+        InitializeObjectAttributes( &attr, &name, OBJ_CASE_INSENSITIVE, NULL, NULL );
+        if (NtOpenFile( &handle, SYNCHRONIZE, &attr, &io, FILE_SHARE_READ, FILE_SYNCHRONOUS_IO_NONALERT ))
         {
             ERR( "failed to create the device manager\n" );
             return 0;
@@ -553,6 +549,7 @@ static NTSTATUS dispatch_create( struct dispatch_context *context )
     FILE_OBJECT *file;
     DEVICE_OBJECT *device = wine_server_get_ptr( context->params.create.device );
     HANDLE handle = wine_server_ptr_handle( context->params.create.file );
+    IO_SECURITY_CONTEXT *sec_ctx;
 
     if (!(file = alloc_kernel_object( IoFileObjectType, handle, sizeof(*file), 0 )))
         return STATUS_NO_MEMORY;
@@ -567,10 +564,16 @@ static NTSTATUS dispatch_create( struct dispatch_context *context )
 
     if (!(irp = IoAllocateIrp( device->StackSize, FALSE ))) return STATUS_NO_MEMORY;
 
+    sec_ctx = malloc( sizeof(*sec_ctx) );
+    sec_ctx->DesiredAccess = context->params.create.access;
+    sec_ctx->AccessState = NULL; /* FIXME */
+    sec_ctx->FullCreateOptions = 0; /* FIXME */
+    sec_ctx->SecurityQos = NULL; /* FIXME */
+
     irpsp = IoGetNextIrpStackLocation( irp );
     irpsp->MajorFunction = IRP_MJ_CREATE;
     irpsp->FileObject = file;
-    irpsp->Parameters.Create.SecurityContext = NULL;  /* FIXME */
+    irpsp->Parameters.Create.SecurityContext = sec_ctx;
     irpsp->Parameters.Create.Options = context->params.create.options;
     irpsp->Parameters.Create.ShareAccess = context->params.create.sharing;
     irpsp->Parameters.Create.FileAttributes = 0;

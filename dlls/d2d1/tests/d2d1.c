@@ -417,6 +417,7 @@ struct d2d1_test_context
     IDXGISurface *surface;
     ID2D1RenderTarget *rt;
     ID2D1DeviceContext *context;
+    ID2D1DeviceContext5 *context5;
     ID2D1Factory *factory;
     ID2D1Factory1 *factory1;
     ID2D1Factory2 *factory2;
@@ -1457,6 +1458,8 @@ static void release_test_context_(unsigned int line, struct d2d1_test_context *c
         ID2D1Factory2_Release(ctx->factory2);
     if (ctx->factory1)
         ID2D1Factory1_Release(ctx->factory1);
+    if (ctx->context5)
+        ID2D1DeviceContext5_Release(ctx->context5);
     ID2D1DeviceContext_Release(ctx->context);
     ID2D1RenderTarget_Release(ctx->rt);
     ref = ID2D1Factory_Release(ctx->factory);
@@ -1507,6 +1510,7 @@ static BOOL init_test_context_(unsigned int line, struct d2d1_test_context *ctx,
 
     hr = ID2D1RenderTarget_QueryInterface(ctx->rt, &IID_ID2D1DeviceContext, (void **)&ctx->context);
     ok_(__FILE__, line)(hr == S_OK, "Failed to get device context, hr %#lx.\n", hr);
+    ID2D1DeviceContext_QueryInterface(ctx->context, &IID_ID2D1DeviceContext5, (void **)&ctx->context5);
 
     ID2D1RenderTarget_GetFactory(ctx->rt, &ctx->factory);
     ID2D1Factory_QueryInterface(ctx->factory, &IID_ID2D1Factory1, (void **)&ctx->factory1);
@@ -14577,6 +14581,121 @@ static void test_effect_3d_transform(BOOL d3d11)
     release_test_context(&ctx);
 }
 
+static void test_effect_atlas(BOOL d3d11)
+{
+    static const struct effect_property properties[] =
+    {
+        { L"InputRect", D2D1_ATLAS_PROP_INPUT_RECT, D2D1_PROPERTY_TYPE_VECTOR4 },
+        { L"InputPaddingRect", D2D1_ATLAS_PROP_INPUT_PADDING_RECT, D2D1_PROPERTY_TYPE_VECTOR4 },
+    };
+    struct d2d1_test_context ctx;
+    unsigned int count, i;
+    ID2D1Effect *effect;
+    D2D_VECTOR_4F vec4;
+    WCHAR name[64];
+    HRESULT hr;
+
+    if (!init_test_context(&ctx, d3d11))
+        return;
+
+    hr = ID2D1DeviceContext_CreateEffect(ctx.context, &CLSID_D2D1Atlas, &effect);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+
+    check_system_properties(effect);
+
+    count = ID2D1Effect_GetPropertyCount(effect);
+    ok(count == ARRAY_SIZE(properties), "Got unexpected property count %u.\n", count);
+    count = ID2D1Effect_GetInputCount(effect);
+    ok(count == 1, "Unexpected input count %u.\n", count);
+
+    for (i = 0; i < ARRAY_SIZE(properties); ++i)
+    {
+        hr = ID2D1Effect_GetPropertyName(effect, properties[i].index, name, ARRAY_SIZE(name));
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        ok(!wcscmp(name, properties[i].name), "Unexpected name %s.\n", wine_dbgstr_w(name));
+        ok(ID2D1Effect_GetType(effect, properties[i].index) == properties[i].type,
+                "Unexpected property type.\n");
+    }
+
+    vec4 = effect_get_vec4_prop(effect, D2D1_ATLAS_PROP_INPUT_RECT);
+    ok(vec4.x == 0.0f && vec4.y == 0.0f && vec4.z == INFINITY && vec4.w == INFINITY,
+            "Unexpected value {%.8e,%.8e,%.8e,%.8e}.\n", vec4.x, vec4.y, vec4.z, vec4.w);
+
+    set_vec4(&vec4, 1.0f, 2.0f, 3.0f, 4.0f);
+    hr = ID2D1Effect_SetValue(effect, D2D1_ATLAS_PROP_INPUT_RECT, D2D1_PROPERTY_TYPE_VECTOR4,
+            (const BYTE *)&vec4, sizeof(vec4));
+    ok(hr == S_OK, "Got unexpected hr %#lx, iteration %u.\n", hr, i);
+    vec4 = effect_get_vec4_prop(effect, D2D1_ATLAS_PROP_INPUT_RECT);
+    ok(vec4.x == 1.0f && vec4.y == 2.0f && vec4.z == 3.0f && vec4.w == 4.0f,
+            "Unexpected value {%.8e,%.8e,%.8e,%.8e}.\n", vec4.x, vec4.y, vec4.z, vec4.w);
+
+    vec4 = effect_get_vec4_prop(effect, D2D1_ATLAS_PROP_INPUT_PADDING_RECT);
+    ok(vec4.x == 0.0f && vec4.y == 0.0f && vec4.z == INFINITY && vec4.w == INFINITY,
+            "Unexpected value {%.8e,%.8e,%.8e,%.8e}.\n", vec4.x, vec4.y, vec4.z, vec4.w);
+
+    set_vec4(&vec4, 1.0f, 2.0f, 3.0f, 4.0f);
+    hr = ID2D1Effect_SetValue(effect, D2D1_ATLAS_PROP_INPUT_PADDING_RECT,
+            D2D1_PROPERTY_TYPE_VECTOR4, (const BYTE *)&vec4, sizeof(vec4));
+    ok(hr == S_OK, "Got unexpected hr %#lx, iteration %u.\n", hr, i);
+    vec4 = effect_get_vec4_prop(effect, D2D1_ATLAS_PROP_INPUT_PADDING_RECT);
+    ok(vec4.x == 1.0f && vec4.y == 2.0f && vec4.z == 3.0f && vec4.w == 4.0f,
+            "Unexpected value {%.8e,%.8e,%.8e,%.8e}.\n", vec4.x, vec4.y, vec4.z, vec4.w);
+
+    ID2D1Effect_Release(effect);
+    release_test_context(&ctx);
+}
+
+static void test_effect_tile(BOOL d3d11)
+{
+    static const struct effect_property properties[] =
+    {
+        { L"Rect", D2D1_TILE_PROP_RECT, D2D1_PROPERTY_TYPE_VECTOR4 },
+    };
+    struct d2d1_test_context ctx;
+    unsigned int count, i;
+    ID2D1Effect *effect;
+    D2D_VECTOR_4F vec4;
+    WCHAR name[64];
+    HRESULT hr;
+
+    if (!init_test_context(&ctx, d3d11))
+        return;
+
+    hr = ID2D1DeviceContext_CreateEffect(ctx.context, &CLSID_D2D1Tile, &effect);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+
+    check_system_properties(effect);
+
+    count = ID2D1Effect_GetPropertyCount(effect);
+    ok(count == ARRAYSIZE(properties), "Got unexpected property count %u.\n", count);
+    count = ID2D1Effect_GetInputCount(effect);
+    ok(count == 1, "Unexpected input count %u.\n", count);
+
+    for (i = 0; i < ARRAYSIZE(properties); ++i)
+    {
+        hr = ID2D1Effect_GetPropertyName(effect, properties[i].index, name, ARRAYSIZE(name));
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        ok(!wcscmp(name, properties[i].name), "Unexpected name %s.\n", wine_dbgstr_w(name));
+        ok(ID2D1Effect_GetType(effect, properties[i].index) == properties[i].type,
+                "Unexpected property type.\n");
+    }
+
+    vec4 = effect_get_vec4_prop(effect, D2D1_TILE_PROP_RECT);
+    ok(vec4.x == 0.0f && vec4.y == 0.0f && vec4.z == 100.0f && vec4.w == 100.0f,
+            "Unexpected value {%.8e,%.8e,%.8e,%.8e}.\n", vec4.x, vec4.y, vec4.z, vec4.w);
+
+    set_vec4(&vec4, 1.0f, 2.0f, 3.0f, 4.0f);
+    hr = ID2D1Effect_SetValue(effect, D2D1_TILE_PROP_RECT, D2D1_PROPERTY_TYPE_VECTOR4,
+            (const BYTE *)&vec4, sizeof(vec4));
+    ok(hr == S_OK, "Got unexpected hr %#lx, iteration %u.\n", hr, i);
+    vec4 = effect_get_vec4_prop(effect, D2D1_TILE_PROP_RECT);
+    ok(vec4.x == 1.0f && vec4.y == 2.0f && vec4.z == 3.0f && vec4.w == 4.0f,
+            "Unexpected value {%.8e,%.8e,%.8e,%.8e}.\n", vec4.x, vec4.y, vec4.z, vec4.w);
+
+    ID2D1Effect_Release(effect);
+    release_test_context(&ctx);
+}
+
 static void test_effect_color_management(BOOL d3d11)
 {
     static const struct effect_property properties[] =
@@ -15969,6 +16088,146 @@ static void test_bitmap_create(BOOL d3d11)
 
         winetest_pop_context();
     }
+
+    release_test_context(&ctx);
+}
+
+static void test_bitmap_brush_dpi_units(BOOL d3d11)
+{
+    struct d2d1_test_context ctx;
+    ID2D1DeviceContext *context;
+    D2D1_SIZE_U pixel_size;
+    D2D1_BITMAP_PROPERTIES1 bitmap_desc;
+    HRESULT hr;
+
+    D2D1_BITMAP_BRUSH_PROPERTIES1 bitmap_brush_desc;
+    ID2D1Bitmap1 *bitmap;
+    D2D1_BRUSH_PROPERTIES brush_desc;
+    ID2D1BitmapBrush1 *bitmap_brush;
+
+    D2D1_UNIT_MODE unit_mode;
+    D2D1_RECT_F rect;
+
+    struct resource_readback rb;
+    unsigned int x, y;
+    D2D1_SIZE_F size;
+    DWORD color;
+    BOOL is_equal;
+
+    static const DWORD bitmap_testdata[] =
+    {
+        0xffff0000, 0xff00ff00, 0xff0000ff, 0xffffffff,
+        0xff000000, 0xff0000ff, 0xff00ff00, 0xffff0000,
+        0xff000000, 0xff0000ff, 0xff00ff00, 0xffff0000,
+        0xffff0000, 0xff00ff00, 0xff0000ff, 0xffffffff,
+    };
+
+    static const DWORD expected_output[4][4] =
+    {
+        { 0xffff0000, 0xff00ff00, 0xff0000ff, 0xffffffff },
+        { 0xff000000, 0xff0000ff, 0xff00ff00, 0xffff0000 },
+        { 0xff000000, 0xff0000ff, 0xff00ff00, 0xffff0000 },
+        { 0xffff0000, 0xff00ff00, 0xff0000ff, 0xffffffff },
+    };
+
+    if (!init_test_context(&ctx, d3d11))
+        return;
+
+    context = ctx.context;
+    pixel_size.width = 4;
+    pixel_size.height = 4;
+
+    bitmap_desc.pixelFormat.format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    bitmap_desc.pixelFormat.alphaMode = D2D1_ALPHA_MODE_IGNORE;
+    /* non-default DPI (anything but 96 to test unit mode) */
+    bitmap_desc.dpiX = 150.0f;
+    bitmap_desc.dpiY = 150.0f;
+    bitmap_desc.bitmapOptions = D2D1_BITMAP_OPTIONS_NONE;
+    bitmap_desc.colorContext = NULL;
+    hr = ID2D1DeviceContext_CreateBitmap(context, pixel_size, bitmap_testdata, 4 * sizeof(*bitmap_testdata),
+            &bitmap_desc, &bitmap);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+
+    bitmap_brush_desc.extendModeX = D2D1_EXTEND_MODE_CLAMP;
+    bitmap_brush_desc.extendModeY = D2D1_EXTEND_MODE_CLAMP;
+    bitmap_brush_desc.interpolationMode = D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR;
+    set_matrix_identity(&brush_desc.transform);
+    brush_desc.opacity = 1.0f;
+    hr = ID2D1DeviceContext_CreateBitmapBrush(context, (ID2D1Bitmap *)bitmap, &bitmap_brush_desc, &brush_desc, &bitmap_brush);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+
+    ID2D1DeviceContext_SetAntialiasMode(context, D2D1_ANTIALIAS_MODE_ALIASED);
+
+    unit_mode = ID2D1DeviceContext_GetUnitMode(context);
+    /* (The default unit mode is DIP according to docs for DrawingStateDescription1) */
+    ok(unit_mode == D2D1_UNIT_MODE_DIPS, "Got unexpected unit mode %#x.\n", unit_mode);
+
+    ID2D1DeviceContext_SetUnitMode(context, D2D1_UNIT_MODE_PIXELS);
+    ID2D1DeviceContext_BeginDraw(context);
+    ID2D1DeviceContext_Clear(context, 0);
+    set_rect(&rect, 0.0f, 0.0f, 4.0f, 4.0f);
+    ID2D1DeviceContext_FillRectangle(context, &rect, (ID2D1Brush *)bitmap_brush);
+    hr = ID2D1DeviceContext_EndDraw(context, NULL, NULL);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+
+    is_equal = TRUE;
+    get_surface_readback(&ctx, &rb);
+    for (y = 0; y < 4; ++y)
+    {
+        for (x = 0; x < 4; ++x)
+        {
+            color = get_readback_colour(&rb, x, y);
+            if (!compare_colour(color, expected_output[y][x], 1))
+            {
+                is_equal = FALSE;
+            }
+        }
+    }
+    release_resource_readback(&rb);
+    ok(is_equal, "Brush pixels do not match expected output.\n");
+
+    ID2D1DeviceContext_BeginDraw(context);
+    ID2D1DeviceContext_Clear(context, 0);
+    set_rect(&rect, 0.0f, 0.0f, 4.0f, 4.0f);
+    ID2D1DeviceContext_DrawBitmap(context, (ID2D1Bitmap *)bitmap, &rect, 1.0f, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, NULL, NULL);
+    hr = ID2D1DeviceContext_EndDraw(context, NULL, NULL);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+
+    is_equal = TRUE;
+    get_surface_readback(&ctx, &rb);
+    for (y = 0; y < 4; ++y)
+    {
+        for (x = 0; x < 4; ++x)
+        {
+            color = get_readback_colour(&rb, x, y);
+            if (!compare_colour(color, expected_output[y][x], 1))
+            {
+                is_equal = FALSE;
+            }
+        }
+    }
+    release_resource_readback(&rb);
+    ok(is_equal, "Bitmap pixels do not match expected output.\n");
+
+    ID2D1DeviceContext_SetUnitMode(context, D2D1_UNIT_MODE_DIPS);
+    size = ID2D1Bitmap_GetSize((ID2D1Bitmap *)bitmap);
+    ID2D1DeviceContext_BeginDraw(context);
+    ID2D1DeviceContext_Clear(context, 0);
+    set_rect(&rect, 0.0f, 0.0f, size.width, size.height);
+    ID2D1DeviceContext_FillRectangle(context, &rect, (ID2D1Brush *)bitmap_brush);
+    hr = ID2D1DeviceContext_EndDraw(context, NULL, NULL);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+
+    /* Check first pixel color (only this pixel because other pixels might yield different data for different DPI) */
+    get_surface_readback(&ctx, &rb);
+    color = get_readback_colour(&rb, 0, 0);
+    ok(compare_colour(color, expected_output[0][0], 1), "In DIP mode, brush pixel 0,0 got unexpected color %#08lx, expected %#08lx.\n",
+            color, expected_output[0][0]);
+    release_resource_readback(&rb);
+
+    ID2D1DeviceContext_SetUnitMode(context, unit_mode);
+    ID2D1BitmapBrush1_Release(bitmap_brush);
+    ID2D1Bitmap1_Release(bitmap);
 
     release_test_context(&ctx);
 }
@@ -18306,6 +18565,497 @@ static void test_sprite_batch(BOOL d3d11)
     release_test_context(&ctx);
 }
 
+static void test_svg_document(BOOL d3d11)
+{
+    struct d2d1_test_context ctx;
+    ID2D1SvgDocument *document, *document2;
+    ID2D1SvgDocument *doc;
+    ID2D1SvgElement *root, *root2;
+    ID2D1SvgElement *elem;
+    ID2D1Factory *factory;
+    D2D1_SIZE_F vp_size;
+    ULONG refcount;
+    HRESULT hr;
+
+    if (!init_test_context(&ctx, d3d11))
+        return;
+
+    if (!ctx.context5)
+    {
+        win_skip("SVG document is not supported.\n");
+        release_test_context(&ctx);
+        return;
+    }
+
+    set_size_f(&vp_size, 800.0f, -600.0f);
+    document = (void *)0xdeadbeef;
+    hr = ID2D1DeviceContext5_CreateSvgDocument(ctx.context5, NULL, vp_size, &document);
+    ok(hr == E_INVALIDARG, "Got unexpected hr %#lx.\n", hr);
+    ok(!document, "Got unexpected document %p.\n", document);
+    set_size_f(&vp_size, 800.0f, 0.0f);
+    document = (void *)0xdeadbeef;
+    hr = ID2D1DeviceContext5_CreateSvgDocument(ctx.context5, NULL, vp_size, &document);
+    ok(hr == E_INVALIDARG, "Got unexpected hr %#lx.\n", hr);
+    ok(!document, "Got unexpected document %p.\n", document);
+    set_size_f(&vp_size, 800.0f, 600.0f);
+    document = NULL;
+    hr = ID2D1DeviceContext5_CreateSvgDocument(ctx.context5, NULL, vp_size, &document);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    ok(!!document, "Got unexpected document %p.\n", document);
+
+    /* Crashes on Windows. */
+    if (0)
+    {
+        ID2D1DeviceContext5_CreateSvgDocument(ctx.context5, NULL, vp_size, NULL);
+    }
+
+    check_interface(document, &IID_IUnknown, TRUE);
+    check_interface(document, &IID_ID2D1Resource, TRUE);
+    check_interface(document, &IID_ID2D1SvgDocument, TRUE);
+    check_interface(document, &IID_ID2D1SvgElement, FALSE);
+
+    factory = NULL;
+    ID2D1SvgDocument_GetFactory(document, &factory);
+    ok(factory == ctx.factory, "Got unexpected factory %p, expected %p.\n", factory, ctx.factory);
+    ID2D1Factory_Release(factory);
+
+    /* Test init/get/set of viewport size. */
+    set_size_f(&vp_size, 0.0f, 0.0f);
+    vp_size = ID2D1SvgDocument_GetViewportSize(document);
+    ok(vp_size.width == 800.0f && vp_size.height == 600.0f,
+            "Got unexpected size {%f, %f}.\n", vp_size.width, vp_size.height);
+    set_size_f(&vp_size, 400.0f, -300.0f);
+    hr = ID2D1SvgDocument_SetViewportSize(document, vp_size);
+    ok(hr == E_INVALIDARG, "Got unexpected hr %#lx.\n", hr);
+    set_size_f(&vp_size, 400.0f, 0.0f);
+    hr = ID2D1SvgDocument_SetViewportSize(document, vp_size);
+    ok(hr == E_INVALIDARG, "Got unexpected hr %#lx.\n", hr);
+    set_size_f(&vp_size, 400.0f, 300.0f);
+    hr = ID2D1SvgDocument_SetViewportSize(document, vp_size);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    set_size_f(&vp_size, 0.0f, 0.0f);
+    vp_size = ID2D1SvgDocument_GetViewportSize(document);
+    ok(vp_size.width == 400.0f && vp_size.height == 300.0f,
+            "Got unexpected size {%f, %f}.\n", vp_size.width, vp_size.height);
+
+    root = NULL;
+    ID2D1SvgDocument_GetRoot(document, &root);
+    todo_wine ok(!!root, "Got unexpected root %p.\n", root);
+    if (!root)
+    {
+        ID2D1SvgDocument_Release(document);
+        release_test_context(&ctx);
+        return;
+    }
+    doc = NULL;
+    ID2D1SvgElement_GetDocument(root, &doc);
+    ok(doc == document, "Got unexpected document %p.\n", doc);
+    ID2D1SvgDocument_Release(doc);
+
+    ID2D1SvgElement_Release(root);
+    root = NULL;
+    ID2D1SvgDocument_GetRoot(document, &root);
+    ok(!!root, "Got unexpected root %p.\n", root);
+    doc = NULL;
+    ID2D1SvgElement_GetDocument(root, &doc);
+    ok(doc == document, "Got unexpected document %p.\n", doc);
+    ID2D1SvgDocument_Release(doc);
+
+    /* Setting the current root is a no-op. */
+    hr = ID2D1SvgDocument_SetRoot(document, root);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    elem = NULL;
+    ID2D1SvgDocument_GetRoot(document, &elem);
+    ok(elem == root, "Got unexpected root %p.\n", elem);
+    ID2D1SvgElement_Release(elem);
+
+    /* Test replacing and restoring root element of document. */
+    hr = ID2D1SvgDocument_SetRoot(document, NULL);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    elem = (void *)0xdeadbeef;
+    ID2D1SvgDocument_GetRoot(document, &elem);
+    ok(!elem, "Got unexpected root element %p.\n", elem);
+    doc = (void *)0xdeadbeef;
+    ID2D1SvgElement_GetDocument(root, &doc);
+    ok(!doc, "Got unexpected document %p.\n", doc);
+    hr = ID2D1SvgDocument_SetRoot(document, root);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    doc = NULL;
+    ID2D1SvgElement_GetDocument(root, &doc);
+    ok(doc == document, "Got unexpected document %p.\n", doc);
+    ID2D1SvgDocument_Release(doc);
+    elem = NULL;
+    ID2D1SvgDocument_GetRoot(document, &elem);
+    ok(root == elem, "Got unexpected root element %p.\n", elem);
+    ID2D1SvgElement_Release(elem);
+
+    /* Tests with a second document. */
+    set_size_f(&vp_size, 800.0f, 600.0f);
+    document2 = NULL;
+    hr = ID2D1DeviceContext5_CreateSvgDocument(ctx.context5, NULL, vp_size, &document2);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    ok(!!document2, "Got unexpected document %p.\n", document2);
+    root2 = NULL;
+    ID2D1SvgDocument_GetRoot(document2, &root2);
+    ok(!!root2, "Got unexpected root %p.\n", root2);
+    hr = ID2D1SvgDocument_SetRoot(document, root2);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    doc = (void *)0xdeadbeef;
+    ID2D1SvgElement_GetDocument(root, &doc);
+    ok(!doc, "Got unexpected document %p.\n", doc);
+    doc = NULL;
+    ID2D1SvgElement_GetDocument(root2, &doc);
+    ok(doc == document, "Got unexpected document %p.\n", doc);
+    ID2D1SvgDocument_Release(doc);
+    elem = NULL;
+    ID2D1SvgDocument_GetRoot(document, &elem);
+    ok(elem == root2, "Got unexpected root %p.\n", elem);
+    ID2D1SvgElement_Release(elem);
+    elem = (void *)0xdeadbeef;
+    ID2D1SvgDocument_GetRoot(document2, &elem);
+    ok(!elem, "Got unexpected root %p.\n", elem);
+    ID2D1SvgDocument_Release(document2);
+    ID2D1SvgElement_Release(root);
+    root = root2;
+
+    /* A held root keeps its released document alive. */
+    ID2D1SvgDocument_Release(document);
+    doc = NULL;
+    ID2D1SvgElement_GetDocument(root, &doc);
+    ok(!!doc, "Got unexpected document %p.\n", doc);
+    elem = NULL;
+    ID2D1SvgDocument_GetRoot(doc, &elem);
+    ok(elem == root, "Got unexpected root %p.\n", elem);
+    ID2D1SvgElement_Release(elem);
+    ID2D1SvgElement_Release(root);
+    refcount = ID2D1SvgDocument_Release(doc);
+    ok(refcount == 0, "Got unexpected refcount %lu.\n", refcount);
+
+    release_test_context(&ctx);
+}
+
+static void test_svg_element(BOOL d3d11)
+{
+    struct d2d1_test_context ctx;
+    ID2D1SvgDocument *document;
+    ID2D1SvgElement *root;
+    ID2D1Factory *factory;
+    D2D1_SIZE_F vp_size;
+    WCHAR name[16];
+    UINT32 count;
+    HRESULT hr;
+
+    if (!init_test_context(&ctx, d3d11))
+        return;
+
+    if (!ctx.context5)
+    {
+        win_skip("SVG document is not supported.\n");
+        release_test_context(&ctx);
+        return;
+    }
+
+    set_size_f(&vp_size, 800.0f, 600.0f);
+    document = NULL;
+    hr = ID2D1DeviceContext5_CreateSvgDocument(ctx.context5, NULL, vp_size, &document);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    ok(!!document, "Got unexpected document %p.\n", document);
+    root = NULL;
+    ID2D1SvgDocument_GetRoot(document, &root);
+    todo_wine ok(!!root, "Got unexpected root %p.\n", root);
+    if (!root)
+    {
+        ID2D1SvgDocument_Release(document);
+        release_test_context(&ctx);
+        return;
+    }
+
+    check_interface(root, &IID_IUnknown, TRUE);
+    check_interface(root, &IID_ID2D1Resource, TRUE);
+    check_interface(root, &IID_ID2D1SvgElement, TRUE);
+
+    factory = NULL;
+    ID2D1SvgElement_GetFactory(root, &factory);
+    ok(factory == ctx.factory, "Got unexpected factory %p, expected %p.\n", factory, ctx.factory);
+    ID2D1Factory_Release(factory);
+
+    count = ID2D1SvgElement_GetTagNameLength(root);
+    ok(count == 3, "Got unexpected tag name length %u.\n", count);
+    /* If count is >= tag name length + 1, successfully get tag name. */
+    wcscpy(name, L"xxxxx");
+    hr = ID2D1SvgElement_GetTagName(root, name, count + 1);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    ok(!wcscmp(name, L"svg"), "Got unexpected tag name %s.\n", debugstr_w(name));
+    /* If count is > 0 and < tag name length + 1, get partial tag name and set
+     * insufficient-buffer error. */
+    wcscpy(name, L"xxxxx");
+    hr = ID2D1SvgElement_GetTagName(root, name, count);
+    ok(hr == D2DERR_INSUFFICIENT_BUFFER, "Got unexpected hr %#lx.\n", hr);
+    ok(!wcscmp(name, L"sv"), "Got unexpected tag name %s.\n", debugstr_w(name));
+    wcscpy(name, L"xxxxx");
+    hr = ID2D1SvgElement_GetTagName(root, name, 1);
+    ok(hr == D2DERR_INSUFFICIENT_BUFFER, "Got unexpected hr %#lx.\n", hr);
+    ok(!wcscmp(name, L""), "Got unexpected tag name %s.\n", debugstr_w(name));
+    wcscpy(name, L"xxxxx");
+    /* If count = 0, set invalid-arg error and don't touch buffer. */
+    hr = ID2D1SvgElement_GetTagName(root, name, 0);
+    ok(hr == E_INVALIDARG, "Got unexpected hr %#lx.\n", hr);
+    ok(!wcscmp(name, L"xxxxx"), "Got unexpected tag name %s.\n", debugstr_w(name));
+
+    ID2D1SvgElement_Release(root);
+    ID2D1SvgDocument_Release(document);
+    release_test_context(&ctx);
+}
+
+/* Elements that are valid SVG, but are not supported by D2D. */
+static const WCHAR *unsupported_svg_tags[] =
+{
+    L"a", L"altGlyph", L"altGlyphDef", L"altGlyphItem", L"animate",
+    L"animateColor", L"animateMotion", L"animateTransform",
+    L"color-profile", L"cursor",
+    L"feBlend", L"feColorMatrix", L"feComponentTransfer", L"feComposite",
+    L"feConvolveMatrix", L"feDiffuseLighting", L"feDisplacementMap",
+    L"feDistantLight", L"feFlood", L"feFuncA", L"feFuncB", L"feFuncG",
+    L"feFuncR", L"feGaussianBlur", L"feImage", L"feMerge", L"feMergeNode",
+    L"feMorphology", L"feOffset", L"fePointLight", L"feSpecularLighting",
+    L"feSpotLight", L"feTile", L"feTurbulence",
+    L"filter", L"font", L"font-face", L"font-face-format",
+    L"font-face-name", L"font-face-src", L"font-face-uri", L"foreignObject",
+    L"glyph", L"glyphRef", L"hkern",
+    L"marker", L"mask", L"metadata", L"missing-glyph", L"mpath",
+    L"pattern", L"script", L"set", L"style", L"switch", L"symbol",
+    L"text", L"textPath", L"tref", L"tspan", L"view", L"vkern",
+};
+
+static const struct
+{
+    const WCHAR *tag;
+    const WCHAR *host_tag;
+}
+svg_elements[] =
+{
+    /* descriptive elements */
+    {L"desc"}, {L"title"},
+
+    /* shapes and references */
+    {L"circle"}, {L"ellipse"},
+    {L"line"}, {L"path"},
+    {L"polygon"}, {L"polyline"},
+    {L"rect"}, {L"use"},
+
+    /* raster images */
+    {L"image"},
+
+    /* gradient stops */
+    {L"stop", L"linearGradient"},
+
+    /* gradients */
+    {L"linearGradient"}, {L"radialGradient"},
+
+    /* clipping paths */
+    {L"clipPath"},
+
+    /* containers */
+    {L"svg"}, {L"defs"},
+    {L"g"},
+};
+
+static BOOL svg_tag_is_descriptive(const WCHAR *tag)
+{
+    return !wcscmp(tag, L"desc")
+        || !wcscmp(tag, L"title");
+}
+
+static BOOL svg_tag_is_shape(const WCHAR *tag)
+{
+    return !wcscmp(tag, L"circle")
+        || !wcscmp(tag, L"ellipse")
+        || !wcscmp(tag, L"line")
+        || !wcscmp(tag, L"path")
+        || !wcscmp(tag, L"polygon")
+        || !wcscmp(tag, L"polyline")
+        || !wcscmp(tag, L"rect")
+        || !wcscmp(tag, L"use");
+}
+
+static BOOL svg_tag_is_gradient(const WCHAR *tag)
+{
+    return !wcscmp(tag, L"linearGradient")
+        || !wcscmp(tag, L"radialGradient");
+}
+
+static BOOL svg_tag_is_container(const WCHAR *tag)
+{
+    return !wcscmp(tag, L"svg")
+        || !wcscmp(tag, L"defs")
+        || !wcscmp(tag, L"g");
+}
+
+static BOOL svg_can_contain(const WCHAR *parent_tag, const WCHAR *child_tag)
+{
+    if (svg_tag_is_descriptive(parent_tag))
+        return FALSE;
+    if (svg_tag_is_descriptive(child_tag))
+        return TRUE;
+    if (!wcscmp(child_tag, L"stop"))
+        return svg_tag_is_gradient(parent_tag);
+    if (!wcscmp(parent_tag, L"clipPath"))
+        return svg_tag_is_shape(child_tag);
+    return svg_tag_is_container(parent_tag);
+}
+
+static void test_svg_element_create_child(BOOL d3d11)
+{
+    struct d2d1_test_context ctx;
+    ID2D1SvgDocument *document;
+    ID2D1SvgElement *root;
+    ID2D1SvgElement *host, *parent, *child;
+    ID2D1SvgElement *elem;
+    HRESULT hr, expected_hr;
+    D2D1_SIZE_F vp_size;
+    unsigned int i, j;
+    WCHAR name[16];
+    ULONG refcount;
+    BOOL valid;
+
+    if (!init_test_context(&ctx, d3d11))
+        return;
+
+    if (!ctx.context5)
+    {
+        win_skip("SVG document is not supported.\n");
+        release_test_context(&ctx);
+        return;
+    }
+
+    set_size_f(&vp_size, 800.0f, 600.0f);
+    document = NULL;
+    hr = ID2D1DeviceContext5_CreateSvgDocument(ctx.context5, NULL, vp_size, &document);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    ok(!!document, "Got unexpected document %p.\n", document);
+    root = NULL;
+    ID2D1SvgDocument_GetRoot(document, &root);
+    todo_wine ok(!!root, "Got unexpected root %p.\n", root);
+    if (!root)
+    {
+        ID2D1SvgDocument_Release(document);
+        release_test_context(&ctx);
+        return;
+    }
+
+    /* Check each parent -> child combination over supported SVG elements. */
+    for (i = 0; i < ARRAY_SIZE(svg_elements); ++i)
+    {
+        winetest_push_context("%s", debugstr_w(svg_elements[i].tag));
+        host = root;
+        if (svg_elements[i].host_tag)
+        {
+            /* Create an intermediate element when 'parent' cannot be a direct child of root. */
+            host = NULL;
+            hr = ID2D1SvgElement_CreateChild(root, svg_elements[i].host_tag, &host);
+            ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+            ok(!!host, "Got unexpected child %p.\n", host);
+        }
+        parent = NULL;
+        hr = ID2D1SvgElement_CreateChild(host, svg_elements[i].tag, &parent);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        ok(!!parent, "Got unexpected child %p.\n", parent);
+
+        hr = ID2D1SvgElement_GetTagName(parent, name, ARRAY_SIZE(name));
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        ok(!wcscmp(name, svg_elements[i].tag), "Got unexpected tag name %s.\n", debugstr_w(name));
+
+        for (j = 0; j < ARRAY_SIZE(svg_elements); ++j)
+        {
+            winetest_push_context("%s", debugstr_w(svg_elements[j].tag));
+            valid = svg_can_contain(svg_elements[i].tag, svg_elements[j].tag);
+            expected_hr = valid ? S_OK : E_INVALIDARG;
+            child = valid ? NULL : (void *)0xdeadbeef;
+            hr = ID2D1SvgElement_CreateChild(parent, svg_elements[j].tag, &child);
+            ok(hr == expected_hr, "Got unexpected hr %#lx.\n", hr);
+            ok(valid ? !!child : !child, "Got unexpected child %p.\n", child);
+            if (child)
+            {
+                hr = ID2D1SvgElement_RemoveChild(parent, child);
+                ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+                ID2D1SvgElement_Release(child);
+            }
+            winetest_pop_context();
+        }
+
+        hr = ID2D1SvgElement_RemoveChild(host, parent);
+        ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+        ID2D1SvgElement_Release(parent);
+        if (host != root)
+        {
+            hr = ID2D1SvgElement_RemoveChild(root, host);
+            ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+            ID2D1SvgElement_Release(host);
+        }
+        winetest_pop_context();
+    }
+
+    /* Check creating SVG elements with valid but unsupported tags. */
+    for (i = 0; i < ARRAY_SIZE(unsupported_svg_tags); ++i)
+    {
+        child = (void *)0xdeadbeef;
+        hr = ID2D1SvgElement_CreateChild(root, unsupported_svg_tags[i], &child);
+        winetest_push_context("%s", debugstr_w(unsupported_svg_tags[i]));
+        ok(hr == E_INVALIDARG, "Got unexpected hr %#lx.\n", hr);
+        ok(!child, "Got unexpected child %p.\n", child);
+        winetest_pop_context();
+    }
+
+    /* Check creating SVG element with invalid tag. */
+    child = (void *)0xdeadbeef;
+    hr = ID2D1SvgElement_CreateChild(root, L"bogus", &child);
+    ok(hr == E_INVALIDARG, "Got unexpected hr %#lx.\n", hr);
+    ok(!child, "Got unexpected child %p.\n", child);
+    /* Tag names are case-sensitive. */
+    child = (void *)0xdeadbeef;
+    hr = ID2D1SvgElement_CreateChild(root, L"RECT", &child);
+    ok(hr == E_INVALIDARG, "Got unexpected hr %#lx.\n", hr);
+    ok(!child, "Got unexpected child %p.\n", child);
+
+    /* A held child keeps its detached, released parent alive. */
+    parent = NULL;
+    hr = ID2D1SvgElement_CreateChild(root, L"linearGradient", &parent);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    ok(!!parent, "Got unexpected child %p.\n", parent);
+    child = NULL;
+    hr = ID2D1SvgElement_CreateChild(parent, L"stop", &child);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    ok(!!child, "Got unexpected child %p.\n", child);
+    elem = NULL;
+    ID2D1SvgElement_GetParent(child, &elem);
+    ok(elem == parent, "Got unexpected parent %p.\n", elem);
+    ID2D1SvgElement_Release(elem);
+    hr = ID2D1SvgElement_RemoveChild(root, parent);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    elem = (void *)0xdeadbeef;
+    ID2D1SvgElement_GetParent(parent, &elem);
+    ok(!elem, "Got unexpected parent %p.\n", elem);
+    ID2D1SvgElement_Release(parent);
+    parent = NULL;
+    ID2D1SvgElement_GetParent(child, &parent);
+    ok(!!parent, "Got unexpected parent %p.\n", parent);
+    /* Removing the child releases its hold on the parent. */
+    hr = ID2D1SvgElement_RemoveChild(parent, child);
+    ok(hr == S_OK, "Got unexpected hr %#lx.\n", hr);
+    elem = (void *)0xdeadbeef;
+    ID2D1SvgElement_GetParent(child, &elem);
+    ok(!elem, "Got unexpected parent %p.\n", elem);
+    hr = ID2D1SvgElement_RemoveChild(root, parent);
+    ok(hr == E_INVALIDARG, "Got unexpected hr %#lx.\n", hr);
+    ID2D1SvgElement_Release(child);
+    refcount = ID2D1SvgElement_Release(parent);
+    ok(refcount == 0, "Got unexpected refcount %lu.\n", refcount);
+
+    ID2D1SvgElement_Release(root);
+    ID2D1SvgDocument_Release(document);
+    release_test_context(&ctx);
+}
+
 START_TEST(d2d1)
 {
     HMODULE d2d1_dll = GetModuleHandleA("d2d1.dll");
@@ -18410,6 +19160,8 @@ START_TEST(d2d1)
     queue_d3d10_test(test_effect_premultiply);
     queue_d3d10_test(test_effect_3d_transform);
     queue_d3d10_test(test_effect_color_management);
+    queue_d3d10_test(test_effect_atlas);
+    queue_d3d10_test(test_effect_tile);
     queue_test(test_transform_graph);
     queue_test(test_offset_transform);
     queue_test(test_blend_transform);
@@ -18419,6 +19171,7 @@ START_TEST(d2d1)
     queue_test(test_image_bounds);
     queue_test(test_bitmap_map);
     queue_test(test_bitmap_create);
+    queue_test(test_bitmap_brush_dpi_units);
     queue_test(test_effect_custom_pixel_shader);
     queue_d3d10_test(test_get_effect_properties);
     queue_test(test_effect_vertex_buffer);
@@ -18433,6 +19186,9 @@ START_TEST(d2d1)
     queue_d3d10_test(test_transformed_geometry);
     queue_d3d10_test(test_glyph_run_world_bounds);
     queue_test(test_sprite_batch);
+    queue_d3d10_test(test_svg_document);
+    queue_d3d10_test(test_svg_element);
+    queue_d3d10_test(test_svg_element_create_child);
 
     run_queued_tests();
 }

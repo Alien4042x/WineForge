@@ -68,11 +68,6 @@ static void mach_set_error(kern_return_t mach_error)
     }
 }
 
-static mach_port_t get_process_port( struct process *process )
-{
-    return process->trace_data;
-}
-
 static int is_rosetta( void )
 {
     static int rosetta_status, did_check = 0;
@@ -113,42 +108,165 @@ void init_tracing_mechanism(void)
     mach_port_deallocate( mach_task_self(), bp );
 }
 
-/* initialize the per-process tracing mechanism */
-void init_process_tracing( struct process *process )
+static struct inflight_port *find_inflight_port( struct thread *thread, mach_port_t client )
 {
+    struct inflight_port *it, *ports = thread->inflight_ports;
+    for (it = ports; it < ports + MAX_INFLIGHT_PORTS; it++) if (it->client == client) return it;
+    return NULL;
+}
+
+/* add a mach port to the inflight list */
+static void thread_add_inflight_mach_port( struct thread *thread, mach_port_t client, mach_port_t server )
+{
+    struct inflight_port *port, new = { .client = client, .server = server };
+
+    if (!MACH_PORT_VALID(server)) return;
+    if (!MACH_PORT_VALID(client))
+    {
+        mach_port_deallocate( mach_task_self(), server );
+        return;
+    }
+
+    /* first check if we already have an entry for this port */
+    if ((port = find_inflight_port( thread, client )))
+    {
+        mach_port_deallocate( mach_task_self(), port->server );
+        *port = new;
+        return;
+    }
+
+    /* now find a free spot to store it */
+    if ((port = find_inflight_port( thread, MACH_PORT_NULL )))
+    {
+        *port = new;
+        return;
+    }
+
+    fatal_error( "%04x: inflight port array is full\n", thread->id );
+}
+
+/* send a mach port to a client process */
+int send_client_mach_port( struct process *process, mach_port_t port, obj_handle_t handle )
+{
+    struct
+    {
+        mach_msg_header_t header;
+        obj_handle_t      handle;
+    } msg;
     mach_msg_return_t ret;
-    int pid;
+
+    msg.header.msgh_bits        = MACH_MSGH_BITS_SET_PORTS(MACH_MSG_TYPE_COPY_SEND, MACH_MSG_TYPE_COPY_SEND, 0);
+    msg.header.msgh_size        = sizeof(msg);
+    msg.header.msgh_remote_port = process->message_port;
+    msg.header.msgh_local_port  = port;
+    msg.handle = handle;
+
+    if ((ret = mach_msg_send( &msg.header )) != MACH_MSG_SUCCESS)
+    {
+        fprintf( stderr, "Protocol error: process %04x: ret 0x%08x", process->id, ret );
+        kill_process( process, 1 );
+        return -1;
+    }
+
+    return 0;
+}
+
+/* receive a mach port from a client process */
+static int receive_mach_port( struct process *process )
+{
     struct
     {
         mach_msg_header_t           header;
+        obj_handle_t                handle;
+        unsigned int                tid;
         mach_msg_trailer_t          trailer; /* only present on receive */
     } msg;
+    struct thread *thread;
+    mach_msg_return_t ret;
+    mach_port_t port;
 
-    for (;;)
+    msg.header.msgh_bits        = 0;
+    msg.header.msgh_size        = sizeof(msg);
+    msg.header.msgh_remote_port = MACH_PORT_NULL;
+    msg.header.msgh_local_port  = server_mach_port;
+
+    if ((ret = mach_msg_receive( &msg.header )) != MACH_MSG_SUCCESS)
     {
-        ret = mach_msg( &msg.header, MACH_RCV_MSG|MACH_RCV_TIMEOUT, 0, sizeof(msg),
-                        server_mach_port, 0, 0 );
-        if (ret)
-        {
-            if (ret != MACH_RCV_TIMED_OUT && debug_level)
-                fprintf( stderr, "warning: mach port receive failed with %x\n", ret );
-            return;
-        }
-
-        /* if anything in the message is invalid, ignore it */
-        if (msg.header.msgh_size != offsetof(typeof(msg), trailer)) continue;
-        if (!MACH_PORT_VALID(msg.header.msgh_remote_port)) continue;
-
-        if (!pid_for_task( msg.header.msgh_remote_port, &pid ))
-        {
-            struct thread *thread = get_thread_from_pid( pid );
-
-            if (thread && !thread->process->trace_data)
-                thread->process->trace_data = msg.header.msgh_remote_port;
-            else
-                mach_port_deallocate( mach_task_self(), msg.header.msgh_remote_port );
-        }
+        fprintf( stderr, "Protocol error: process %04x: ret 0x%08x", process->id, ret );
+        kill_process( process, 1 );
+        return -1;
     }
+
+    /* if anything in the message is invalid, ignore it */
+    if (msg.header.msgh_size != offsetof(typeof(msg), trailer)) return 0;
+    if (!MACH_PORT_VALID(port = msg.header.msgh_remote_port)) return 0;
+
+    if (!(thread = get_thread_from_id( msg.tid )) || thread->process != process || thread->state == TERMINATED)
+    {
+        if (debug_level) fprintf( stderr, "%04x: *port* %d <- %d bad thread id\n", msg.tid, msg.handle, port );
+        mach_port_deallocate( mach_task_self(), port );
+    }
+    else
+    {
+        if (debug_level) fprintf( stderr, "%04x: *port* %d <- %d\n", thread->id, msg.handle, port );
+        thread_add_inflight_mach_port( thread, msg.handle, port );
+    }
+    if (thread) release_object( thread );
+    return 0;
+}
+
+static void clear_inflight_port( struct inflight_port *port )
+{
+    port->client = port->server = MACH_PORT_NULL;
+}
+
+/* get an inflight mach port and purge it from the list */
+/* the mach port must be closed when no longer used */
+mach_port_t thread_get_inflight_mach_port( struct thread *thread, mach_port_t client )
+{
+    struct inflight_port *port;
+
+    if (!MACH_PORT_VALID(client)) return MACH_PORT_NULL;
+
+    do
+    {
+        if ((port = find_inflight_port( thread, client )))
+        {
+            mach_port_t ret = port->server;
+            clear_inflight_port( port );
+            return ret;
+        }
+    } while (!receive_mach_port( thread->process ));  /* in case it is still in the socket buffer */
+    return MACH_PORT_NULL;
+}
+
+/* close and reset any pending inflight mach port */
+void thread_clear_mach_ports( struct thread *thread )
+{
+    for (int i = 0; i < MAX_INFLIGHT_PORTS; i++)
+    {
+        mach_port_t port = thread->inflight_ports[i].server;
+        if (MACH_PORT_VALID(port)) mach_port_deallocate( mach_task_self(), port );
+        clear_inflight_port( thread->inflight_ports + i );
+    }
+}
+
+/* initialize the per-process tracing mechanism */
+void init_process_tracing( struct process *process )
+{
+    struct thread *thread;
+    int pid;
+
+    process->process_port = thread_get_inflight_mach_port( current, 1 );
+    process->message_port = thread_get_inflight_mach_port( current, 2 );
+
+    if (pid_for_task( process->process_port, &pid ) || !(thread = get_thread_from_pid( pid )) || thread->process != process)
+    {
+        fprintf( stderr, "Protocol error: process %04x: invalid process port %d", process->id, process->process_port );
+        kill_process( process, 1 );
+        return;
+    }
+
     /* On Mach thread priorities depend on having the process port available, so
      * reapply all thread priorities here after process tracing is initialized */
     set_process_base_priority( process, process->base_priority );
@@ -157,10 +275,15 @@ void init_process_tracing( struct process *process )
 /* terminate the per-process tracing mechanism */
 void finish_process_tracing( struct process *process )
 {
-    if (process->trace_data)
+    if (process->process_port)
     {
-        mach_port_deallocate( mach_task_self(), process->trace_data );
-        process->trace_data = 0;
+        mach_port_deallocate( mach_task_self(), process->process_port );
+        process->process_port = 0;
+    }
+    if (process->message_port)
+    {
+        mach_port_deallocate( mach_task_self(), process->message_port );
+        process->message_port = 0;
     }
 }
 
@@ -176,7 +299,7 @@ void get_thread_context( struct thread *thread, struct context_data *context, un
     x86_debug_state_t state;
     mach_msg_type_number_t count = sizeof(state) / sizeof(int);
     mach_msg_type_name_t type;
-    mach_port_t port, process_port = get_process_port( thread->process );
+    mach_port_t port, process_port = thread->process->process_port;
     kern_return_t ret;
     unsigned long dr[8];
 
@@ -262,7 +385,7 @@ void set_thread_context( struct thread *thread, const struct context_data *conte
     x86_debug_state_t state;
     mach_msg_type_number_t count = sizeof(state) / sizeof(int);
     mach_msg_type_name_t type;
-    mach_port_t port, process_port = get_process_port( thread->process );
+    mach_port_t port, process_port = thread->process->process_port;
     unsigned long dr[8];
     kern_return_t ret;
 
@@ -359,7 +482,7 @@ extern int __pthread_kill( mach_port_t, int );
 int send_thread_signal( struct thread *thread, int sig )
 {
     int ret = -1;
-    mach_port_t process_port = get_process_port( thread->process );
+    mach_port_t process_port = thread->process->process_port;
 
     if (thread->unix_pid != -1 && process_port)
     {
@@ -390,7 +513,7 @@ int read_process_memory( struct process *process, client_ptr_t ptr, data_size_t 
 {
     kern_return_t ret;
     mach_vm_size_t bytes_read;
-    mach_port_t process_port = get_process_port( process );
+    mach_port_t process_port = process->process_port;
 
     if (!process_port)
     {
@@ -413,7 +536,7 @@ int write_process_memory( struct process *process, client_ptr_t ptr, data_size_t
                           data_size_t *written )
 {
     kern_return_t ret;
-    mach_port_t process_port = get_process_port( process );
+    mach_port_t process_port = process->process_port;
     mach_vm_offset_t data;
 
     if (written) *written = 0;

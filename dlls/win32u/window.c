@@ -289,6 +289,18 @@ void *free_user_handle( HANDLE handle, unsigned short type )
     return ptr;
 }
 
+static BOOL is_window_surface_layered( HWND hwnd )
+{
+    BOOL layered;
+    WND *win;
+
+    if (!(win = get_win_ptr( hwnd )) || win == WND_DESKTOP || win == WND_OTHER_PROCESS) return FALSE;
+    layered = win->surface && win->surface->alpha_mask;
+    release_win_ptr( win );
+
+    return layered;
+}
+
 static pthread_mutex_t surfaces_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct list client_surfaces = LIST_INIT( client_surfaces ); /* non-owning used client surfaces */
 static struct list unused_surfaces = LIST_INIT( unused_surfaces ); /* owning unused client surfaces */
@@ -300,6 +312,7 @@ static void client_surface_detach_locked( struct client_surface *surface )
     list_remove( &surface->entry );
     surface->funcs->detach( surface );
     surface->toplevel = NULL;
+    surface->layered = FALSE;
     surface->hwnd = NULL;
 }
 
@@ -361,10 +374,11 @@ static void client_surface_update_locked( struct client_surface *surface )
     HWND toplevel = surface->toplevel;
 
     surface->toplevel = NtUserGetAncestor( surface->hwnd, GA_ROOT );
+    surface->layered = is_window_surface_layered( surface->toplevel );
     surface->virtual_rect = get_client_surface_rects( surface->toplevel, surface->hwnd, &surface->monitor_rect );
 
-    TRACE( "updating %s, toplevel %p, virtual_rect %s, monitor_rect %s\n", debugstr_client_surface( surface ), surface->toplevel,
-           wine_dbgstr_rect( &surface->virtual_rect ), wine_dbgstr_rect( &surface->monitor_rect ) );
+    TRACE( "updating %s, toplevel %p, layered %u, virtual_rect %s, monitor_rect %s\n", debugstr_client_surface( surface ), surface->toplevel,
+           surface->layered, wine_dbgstr_rect( &surface->virtual_rect ), wine_dbgstr_rect( &surface->monitor_rect ) );
     surface->funcs->update( surface );
 
     surface->updated = surface->updated || surface->toplevel != toplevel ||
@@ -404,6 +418,7 @@ void *client_surface_create( const struct client_surface_funcs *funcs, HWND hwnd
     surface->format = format;
     surface->raw = raw;
     surface->toplevel = toplevel;
+    surface->layered = is_window_surface_layered( toplevel );
     surface->virtual_rect = get_client_surface_rects( toplevel, hwnd, &surface->monitor_rect );
     list_init( &surface->entry );
 
@@ -1354,6 +1369,12 @@ static LONG_PTR get_window_long_size( HWND hwnd, INT offset, UINT size, BOOL ans
     LONG_PTR retval = 0;
     WND *win;
 
+    /* some builtin window classes allow manipulating their private state, probably for compatibility */
+    switch (get_window_fnid( hwnd ))
+    {
+    case MAKE_FNID(NTUSER_WNDPROC_BUTTON): if (size == 2) internal = TRUE; break;
+    }
+
     switch (offset)
     {
     default:
@@ -1569,6 +1590,12 @@ static LONG_PTR set_window_long_internal( HWND hwnd, INT offset, UINT size,
     WND *win;
 
     TRACE( "%p %d %lx %c\n", hwnd, offset, newval, ansi ? 'A' : 'W' );
+
+    /* some builtin window classes allow manipulating their private state, probably for compatibility */
+    switch (get_window_fnid( hwnd ))
+    {
+    case MAKE_FNID(NTUSER_WNDPROC_BUTTON): if (size == 2) internal = TRUE; break;
+    }
 
     if (is_broadcast(hwnd))
     {
@@ -2392,7 +2419,7 @@ static BOOL apply_window_pos( HWND hwnd, HWND insert_after, UINT swp_flags, stru
             wine_server_add_data( req, extra_rects, sizeof(extra_rects) );
         }
         if (new_surface) req->paint_flags |= SET_WINPOS_PAINT_SURFACE;
-        if (win->clip_clients) req->paint_flags |= SET_WINPOS_PIXEL_FORMAT;
+        if (win->clip_clients && !is_layered) req->paint_flags |= SET_WINPOS_PIXEL_FORMAT;
 
         if ((ret = !wine_server_call( req )))
         {
@@ -2733,6 +2760,10 @@ BOOL WINAPI NtUserUpdateLayeredWindow( HWND hwnd, HDC hdc_dst, const POINT *pts_
     RECT surface_rect;
     SIZE offset;
     BOOL ret = FALSE;
+
+    TRACE( "hwnd %p hdc_dst %p pts_dst %s size %s hdc_src %p pts_src %s key %#x blend %p flags %#x dirty %s\n", hwnd,
+           hdc_dst, wine_dbgstr_point( pts_dst ), debugstr_size( size ), hdc_src, wine_dbgstr_point( pts_src ), key,
+           blend, flags, wine_dbgstr_rect( dirty ) );
 
     if (flags & ~(ULW_COLORKEY | ULW_ALPHA | ULW_OPAQUE | ULW_EX_NORESIZE) ||
         !(get_window_long( hwnd, GWL_EXSTYLE ) & WS_EX_LAYERED) ||
@@ -4523,14 +4554,20 @@ static BOOL can_activate_window( HWND hwnd )
     return !(style & WS_DISABLED);
 }
 
-/*******************************************************************
- *         activate_other_window
- *
- * Activates window other than hwnd.
- */
-static void activate_other_window( HWND hwnd )
+/* get the root owner, regardless of WS_POPUP style */
+static HWND get_root_owner( HWND hwnd )
 {
-    HWND hwnd_to, fg;
+    HWND owner;
+    while (!(get_window_long( hwnd, GWL_STYLE ) & WS_CHILD) &&
+           (owner = get_window_relative( hwnd, GW_OWNER )))
+        hwnd = owner;
+    return hwnd;
+}
+
+/* find a window to activate other than hwnd */
+HWND get_next_active_window( HWND hwnd, BOOL popups )
+{
+    HWND hwnd_to;
 
     if ((get_window_long( hwnd, GWL_STYLE ) & WS_POPUP) &&
         (hwnd_to = get_window_relative( hwnd, GW_OWNER )))
@@ -4543,7 +4580,7 @@ static void activate_other_window( HWND hwnd )
     for (;;)
     {
         if (!(hwnd_to = get_window_relative( hwnd_to, GW_HWNDNEXT ))) break;
-        if (can_activate_window( hwnd_to )) goto done;
+        if ((popups || get_root_owner( hwnd_to ) != hwnd) && can_activate_window( hwnd_to )) goto done;
     }
 
     hwnd_to = get_window_relative( get_desktop_window(), GW_CHILD );
@@ -4554,11 +4591,23 @@ static void activate_other_window( HWND hwnd )
             hwnd_to = 0;
             break;
         }
-        if (can_activate_window( hwnd_to )) goto done;
+        if ((popups || get_root_owner( hwnd_to ) != hwnd) && can_activate_window( hwnd_to )) goto done;
         if (!(hwnd_to = get_window_relative( hwnd_to, GW_HWNDNEXT ))) break;
     }
 
  done:
+    return hwnd_to;
+}
+
+/*******************************************************************
+ *         activate_other_window
+ *
+ * Activates window other than hwnd.
+ */
+static void activate_other_window( HWND hwnd )
+{
+    HWND hwnd_to = get_next_active_window( hwnd, TRUE ), fg;
+
     fg = NtUserGetForegroundWindow();
     TRACE( "win = %p fg = %p\n", hwnd_to, fg );
     if (!fg || hwnd == fg)

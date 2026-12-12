@@ -43,10 +43,12 @@ struct d3dkmt_object
     data_size_t         runtime_size;   /* size of client runtime data */
     struct fd          *fd;             /* fd object for unix fds */
     struct fd_desc      fd_desc;        /* host specific fd metadata */
+    mach_port_t         mach_port;      /* mach port on macOS */
 };
 
 static void d3dkmt_object_dump( struct object *obj, int verbose );
 static struct fd *d3dkmt_object_get_fd( struct object *obj );
+static mach_port_t d3dkmt_object_get_mach_port( struct object *obj );
 static void d3dkmt_object_destroy( struct object *obj );
 
 static const struct object_ops d3dkmt_object_ops =
@@ -55,6 +57,7 @@ static const struct object_ops d3dkmt_object_ops =
     .type    = &no_type,
     .dump    = d3dkmt_object_dump,
     .get_fd  = d3dkmt_object_get_fd,
+    .get_mach_port = d3dkmt_object_get_mach_port,
     .destroy = d3dkmt_object_destroy,
 };
 
@@ -106,6 +109,7 @@ struct d3dkmt_sync
 };
 
 static void d3dkmt_sync_dump( struct object *obj, int verbose );
+static struct fd *d3dkmt_sync_get_fd( struct object *obj );
 static void d3dkmt_sync_destroy( struct object *obj );
 
 static const struct object_ops d3dkmt_sync_ops =
@@ -113,6 +117,7 @@ static const struct object_ops d3dkmt_sync_ops =
     .size    = sizeof(struct d3dkmt_sync),
     .type    = &no_type,
     .dump    = d3dkmt_sync_dump,
+    .get_fd  = d3dkmt_sync_get_fd,
     .destroy = d3dkmt_sync_destroy,
 };
 
@@ -327,6 +332,18 @@ static struct fd *d3dkmt_object_get_fd( struct object *obj )
     return NULL;
 }
 
+static mach_port_t d3dkmt_object_get_mach_port( struct object *obj )
+{
+#ifdef __APPLE__
+    struct d3dkmt_object *object = (struct d3dkmt_object *)obj;
+    assert( obj->ops == &d3dkmt_object_ops );
+
+    if (object->mach_port) return object->mach_port;
+#endif
+    set_error( STATUS_NO_SUCH_FILE );
+    return 0;
+}
+
 static void d3dkmt_object_destroy( struct object *obj )
 {
     struct d3dkmt_object *object = (struct d3dkmt_object *)obj;
@@ -334,6 +351,9 @@ static void d3dkmt_object_destroy( struct object *obj )
 
     if (object->global) free_object_handle( object->global );
     if (object->fd) release_object( object->fd );
+#ifdef __APPLE__
+    if (object->mach_port) mach_port_deallocate( mach_task_self(), object->mach_port );
+#endif /* __APPLE__ */
     free( object->runtime );
 }
 
@@ -346,6 +366,7 @@ static struct d3dkmt_object *d3dkmt_object_create( enum d3dkmt_type type, data_s
     object->global          = 0;
     object->runtime_size    = runtime_size;
     object->fd              = NULL;
+    object->mach_port       = 0;
 
     if (!(object->runtime = memdup( runtime, runtime_size )) ||
         !(object->global = alloc_object_handle( object )))
@@ -392,6 +413,7 @@ static struct d3dkmt_object *d3dkmt_mutex_create( unsigned __int64 key_value, da
     object->base.global          = 0;
     object->base.runtime_size    = runtime_size;
     object->base.fd              = NULL;
+    object->base.mach_port       = 0;
     object->key_value            = key_value;
     object->fence_value          = 0;
     object->abandoned            = false;
@@ -490,6 +512,17 @@ static void d3dkmt_sync_dump( struct object *obj, int verbose )
     fprintf( stderr, "d3dkmt sync global=%#x\n", sync->base.global );
 }
 
+static struct fd *d3dkmt_sync_get_fd( struct object *obj )
+{
+    struct d3dkmt_sync *sync = (struct d3dkmt_sync *)obj;
+    assert( obj->ops == &d3dkmt_sync_ops );
+
+    if (sync->base.fd) return (struct fd *)grab_object( sync->base.fd );
+
+    set_error( STATUS_NO_SUCH_FILE );
+    return NULL;
+}
+
 static void d3dkmt_sync_destroy( struct object *obj )
 {
     struct d3dkmt_sync *sync = (struct d3dkmt_sync *)obj;
@@ -505,6 +538,7 @@ static void d3dkmt_sync_destroy( struct object *obj )
     }
 
     if (sync->base.global) free_object_handle( sync->base.global );
+    if (sync->base.fd) release_object( sync->base.fd );
     free( sync->base.runtime );
 }
 
@@ -517,6 +551,7 @@ static struct d3dkmt_object *d3dkmt_sync_create( data_size_t runtime_size, const
     object->base.global          = 0;
     object->base.runtime_size    = runtime_size;
     object->base.fd              = NULL;
+    object->base.mach_port       = 0;
     object->fence_value          = 0;
     list_init( &object->waits );
 
@@ -578,8 +613,11 @@ DECL_HANDLER(d3dkmt_object_create)
 {
     struct d3dkmt_object *object;
     struct fd *fd = NULL;
+    mach_port_t port = 0;
 
-    if (req->fd >= 0)
+    if (req->fd_desc.type == FD_MACH_PORT)
+        port = thread_get_inflight_mach_port( current, req->fd );
+    else if (req->fd_desc.type)
     {
         int unix_fd;
         if ((unix_fd = thread_get_inflight_fd( current, req->fd )) < 0) return;
@@ -605,6 +643,8 @@ DECL_HANDLER(d3dkmt_object_create)
         object->fd = (struct fd *)grab_object( fd );
     }
     object->fd_desc = req->fd_desc;
+    object->mach_port = port;
+    port = 0;
 
     reply->handle = alloc_handle( current->process, object, STANDARD_RIGHTS_ALL, OBJ_INHERIT );
     reply->global = object->global;
@@ -612,6 +652,9 @@ DECL_HANDLER(d3dkmt_object_create)
 
 done:
     if (fd) release_object( fd );
+#ifdef __APPLE__
+    if (port) mach_port_deallocate( mach_task_self(), port );
+#endif /* __APPLE__ */
 }
 
 /* update a global d3dkmt object */
@@ -697,7 +740,7 @@ DECL_HANDLER(d3dkmt_share_objects)
         shared->resource = grab_object( resource );
         if ((shared->mutex = mutex)) grab_object( mutex );
         if ((shared->sync = sync)) grab_object( sync );
-        reply->handle = alloc_handle( current->process, shared, req->access, OBJ_INHERIT );
+        reply->handle = alloc_handle_no_access_check( current->process, shared, req->access, OBJ_INHERIT );
         release_object( shared );
     }
     else
@@ -709,7 +752,7 @@ DECL_HANDLER(d3dkmt_share_objects)
         params.ops = &dxgk_shared_sync_ops;
         if (!(shared = create_named_object( &params ))) goto done;
         shared->sync = grab_object( sync );
-        reply->handle = alloc_handle( current->process, shared, req->access, OBJ_INHERIT );
+        reply->handle = alloc_handle_no_access_check( current->process, shared, req->access, OBJ_INHERIT );
         release_object( shared );
     }
 

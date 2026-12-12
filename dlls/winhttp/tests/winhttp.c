@@ -6397,10 +6397,24 @@ static void test_connection_cache(int port)
     WinHttpCloseHandle(ses);
 }
 
+static const WCHAR * get_raw_header(const WCHAR *headers, const WCHAR *name)
+{
+    const WCHAR *p = headers;
+
+    while (*p)
+    {
+        if (wcsstr(p, name)) return p;
+        p += wcslen(p) + 1;
+    }
+
+    return NULL;
+}
+
 static void test_decompression(void)
 {
     HINTERNET ses, req, con;
     DWORD decompression, len, status, size;
+    WCHAR *headers;
     BOOL ret;
 
     ses = WinHttpOpen( L"winetest", WINHTTP_ACCESS_TYPE_NO_PROXY, NULL, NULL, 0 );
@@ -6433,6 +6447,26 @@ static void test_decompression(void)
     ret = WinHttpQueryHeaders( req, WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER, NULL, &len, &size, 0 );
     ok( !ret && GetLastError() == ERROR_WINHTTP_HEADER_NOT_FOUND, "got %lu\n", GetLastError() );
     ok( len == 0xdeadbeef, "got %lu\n", len );
+
+    size = 0;
+    ret = WinHttpQueryHeaders( req, WINHTTP_QUERY_RAW_HEADERS_CRLF, NULL, NULL, &size, 0 );
+    ok( !ret, "success\n" );
+
+    headers = malloc( size );
+    ret = WinHttpQueryHeaders( req, WINHTTP_QUERY_RAW_HEADERS_CRLF, NULL, headers, &size, 0 );
+    ok( ret, "got %lu\n", GetLastError() );
+    ok( !wcsstr(headers, L"Content-Length"), "Unexpected header\n" );
+    free( headers );
+
+    size = 0;
+    ret = WinHttpQueryHeaders( req, WINHTTP_QUERY_RAW_HEADERS, NULL, NULL, &size, 0 );
+    ok( !ret, "success\n" );
+
+    headers = malloc( size );
+    ret = WinHttpQueryHeaders( req, WINHTTP_QUERY_RAW_HEADERS, NULL, headers, &size, 0 );
+    ok( ret, "got %lu\n", GetLastError() );
+    ok( !get_raw_header(headers, L"Content-Length"), "Unexpected header\n" );
+    free( headers );
 
     for (;;)
     {
@@ -6523,6 +6557,59 @@ static void test_recursive_async(void)
     CloseHandle( wait );
 }
 
+static void test_option_inheritance(void)
+{
+    HINTERNET ses, req, con;
+    DWORD opt, size, err;
+    BOOL ret;
+
+    ses = WinHttpOpen(NULL, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME,
+            WINHTTP_NO_PROXY_BYPASS, 0);
+    ok(ses != NULL, "got %lu\n", GetLastError());
+
+    opt = WINHTTP_AUTOLOGON_SECURITY_LEVEL_LOW;
+    size = sizeof(opt);
+    ret = WinHttpSetOption(ses, WINHTTP_OPTION_AUTOLOGON_POLICY, &opt, size);
+    ok(ret, "got %lu\n", GetLastError());
+
+    opt = 0xdeadbeef;
+    SetLastError(0xdeadbeef);
+    ret = WinHttpQueryOption(ses, WINHTTP_OPTION_AUTOLOGON_POLICY, &opt, &size);
+    ok(ret, "query WINHTTP_OPTION_AUTOLOGON_POLICY failed for a session, error: %lu\n",
+            GetLastError());
+    ok(opt == WINHTTP_AUTOLOGON_SECURITY_LEVEL_LOW, "read value isn't matching: %lu\n", opt);
+
+    con = WinHttpConnect(ses, L"test.winehq.org", INTERNET_DEFAULT_HTTP_PORT, 0);
+    ok(con != NULL, "WinHttpConnect failed to open a connection, error: %lu\n", GetLastError());
+
+    SetLastError(0xdeadbeef);
+    req = WinHttpOpenRequest(con, NULL, NULL, NULL, WINHTTP_NO_REFERER,
+                             WINHTTP_DEFAULT_ACCEPT_TYPES, 0);
+    err = GetLastError();
+    if (req == NULL && err == ERROR_WINHTTP_NAME_NOT_RESOLVED)
+    {
+        skip("Network unreachable, skipping the test\n");
+        goto done;
+    }
+    ok(req != NULL, "got %lu\n", err);
+    ok(err == ERROR_SUCCESS, "got %lu\n", err);
+
+    opt = 0xdeadbeef;
+    SetLastError(0xdeadbeef);
+    ret = WinHttpQueryOption(req, WINHTTP_OPTION_AUTOLOGON_POLICY, &opt, &size);
+    ok(ret, "query WINHTTP_OPTION_AUTOLOGON_POLICY failed for a request, error: %lu\n",
+            GetLastError());
+    ok(opt == WINHTTP_AUTOLOGON_SECURITY_LEVEL_LOW, "read value isn't matching: %lu\n", opt);
+
+done:
+    SetLastError(0xdeadbeef);
+    ret = WinHttpCloseHandle(con);
+    ok(ret, "WinHttpCloseHandle failed on closing connection: %lu\n", GetLastError());
+    SetLastError(0xdeadbeef);
+    ret = WinHttpCloseHandle(ses);
+    ok(ret, "WinHttpCloseHandle failed on closing session: %lu\n", GetLastError());
+}
+
 START_TEST (winhttp)
 {
     struct server_info si;
@@ -6559,6 +6646,7 @@ START_TEST (winhttp)
     test_max_http_automatic_redirects();
     test_decompression();
     test_recursive_async();
+    test_option_inheritance();
 
     si.event = CreateEventW(NULL, 0, 0, NULL);
     si.port = 7532;

@@ -700,7 +700,7 @@ static struct window *create_window( struct window *parent, struct window *owner
     struct obj_locator class_locator;
     unsigned int fnid;
 
-    if (!(desktop = get_thread_desktop( current, DESKTOP_CREATEWINDOW ))) return NULL;
+    if (!(desktop = get_thread_desktop( current, 0 ))) return NULL;
 
     if (!(class = grab_class( current->process, atom, class_instance, &class_locator )))
     {
@@ -943,24 +943,20 @@ static void screen_to_client( struct window *win, int *x, int *y, unsigned int d
 }
 
 /* check if window and all its ancestors are visible */
-int is_window_visible( user_handle_t window )
+int is_window_visible( struct window *win )
 {
-    struct window *win = get_user_object( window, NTUSER_OBJ_WINDOW );
     for (;;)
     {
         if (!is_visible( win )) return 0;
-        win = win->parent;
+        if (!(win = win->parent)) return 1;
         /* if parent is minimized children are not visible */
         if (is_minimized( win )) return 0;
     }
-    return 1;
 }
 
-int is_window_transparent( user_handle_t window )
+int is_window_transparent( struct window *win )
 {
-    struct window *win = get_user_object( window, NTUSER_OBJ_WINDOW );
-    if (!win) return 0;
-    return is_layered( win ) && is_transparent( win );
+    return win && is_layered( win ) && is_transparent( win );
 }
 
 static bool is_window_using_parent_dc( struct window *win )
@@ -1322,7 +1318,7 @@ static struct region *get_visible_region( struct window *win, unsigned int flags
 
     /* first check if all ancestors are visible */
 
-    if (!is_visible( win )) return region;  /* empty region */
+    if (!is_window_visible( win )) return region;  /* empty region */
 
     if (is_desktop_window( win ))
     {
@@ -1862,7 +1858,7 @@ static unsigned int get_window_update_flags( struct window *win, struct window *
 
     /* if some parent is not visible start from the next sibling */
 
-    if (!is_visible( win )) return 0;
+    if (!is_window_visible( win )) return 0;
     for (ptr = from_child; ptr; ptr = ptr->parent)
     {
         if (!is_visible( ptr ) || is_minimized( ptr )) from_sibling = ptr;
@@ -1995,7 +1991,7 @@ static void set_window_pos( struct window *win, struct window *previous,
     int zorder_changed = 0;
     bool visible;
 
-    if (win->parent && !is_visible( win->parent )) visible = false;
+    if (win->parent && !is_window_visible( win->parent )) visible = 0;
     else visible = is_visible( win ) || (swp_flags & SWP_SHOWWINDOW);
 
     if (visible && !(old_vis_rgn = get_visible_region( win, DCX_WINDOW ))) return;
@@ -2166,7 +2162,7 @@ static void set_window_region( struct window *win, struct region *region, int re
     struct region *old_vis_rgn = NULL, *exposed_rgn;
 
     /* no need to redraw if window is not visible */
-    if (redraw && !is_visible( win )) redraw = 0;
+    if (redraw && !is_window_visible( win )) redraw = 0;
 
     if (redraw) old_vis_rgn = get_visible_region( win, DCX_WINDOW );
 
@@ -2200,7 +2196,7 @@ void free_window_handle( struct window *win )
     assert( win->handle );
 
     /* hide the window */
-    if (is_visible(win))
+    if (is_window_visible(win))
     {
         struct region *vis_rgn = get_visible_region( win, DCX_WINDOW );
 
@@ -2880,7 +2876,7 @@ DECL_HANDLER(set_window_pos)
     reply->new_ex_style = win->shared->info.style.ex;
 
     top = get_top_clipping_window( win );
-    if (is_visible( top ) && (top->paint_flags & PAINT_HAS_SURFACE)) reply->surface_win = top->handle;
+    if (is_window_visible( top ) && (top->paint_flags & PAINT_HAS_SURFACE)) reply->surface_win = top->handle;
 }
 
 
@@ -3050,7 +3046,7 @@ DECL_HANDLER(get_window_region)
     reply->visible_rect = win->visible_rect;
     if (req->surface)
     {
-        if (!is_visible( win )) return;
+        if (!is_window_visible( win )) return;
 
         if ((region = get_surface_region( win )))
         {
@@ -3181,7 +3177,7 @@ void set_window_rect_visible( user_handle_t window, struct rectangle rect )
     struct window *ptr, *win;
     struct rectangle tmp;
 
-    if (!(win = get_window( window )) || !win->parent || !is_visible( win )) return;  /* nothing to do */
+    if (!(win = get_window( window )) || !win->parent || !is_window_visible( win )) return;  /* nothing to do */
 
     map_point_raw_to_virt( win->desktop, &rect.left, &rect.top );
     map_point_raw_to_virt( win->desktop, &rect.right, &rect.bottom );
@@ -3234,7 +3230,7 @@ DECL_HANDLER(redraw_window)
         if (is_desktop_window( win )) flags &= ~RDW_ALLCHILDREN;
     }
 
-    if (!is_visible( win )) return;  /* nothing to do */
+    if (!is_window_visible( win )) return;  /* nothing to do */
 
     if (flags & (RDW_VALIDATE|RDW_INVALIDATE))
     {

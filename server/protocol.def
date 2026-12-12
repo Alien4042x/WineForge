@@ -1715,6 +1715,14 @@ enum server_fd_type
 };
 
 
+/* Get a mach_port_t associated with an object */
+@REQ(get_handle_mach_port)
+    obj_handle_t handle;        /* handle to the object */
+@REPLY
+    unsigned int access;        /* handle access rights */
+@END
+
+
 /* Retrieve (or allocate) the client-side directory cache entry */
 @REQ(get_directory_cache_entry)
     obj_handle_t handle;        /* handle to the directory */
@@ -1834,21 +1842,6 @@ enum server_fd_type
     unsigned short icmp_seq;      /* ICMP packed sequence */
 @REPLY
     unsigned short icmp_id;       /* ICMP packet id */
-@END
-
-
-/* Retrieve the next pending console ioctl request */
-@REQ(get_next_console_request)
-    obj_handle_t handle;        /* console server handle */
-    int          signal;        /* server signal state */
-    int          read;          /* 1 if reporting result of blocked read ioctl */
-    unsigned int status;        /* status of previous ioctl */
-    VARARG(out_data,bytes);     /* out_data of previous ioctl */
-@REPLY
-    unsigned int code;          /* ioctl code */
-    unsigned int output;        /* output id or 0 for input */
-    data_size_t  out_size;      /* ioctl output size */
-    VARARG(in_data,bytes);      /* ioctl in_data */
 @END
 
 
@@ -3804,15 +3797,6 @@ struct handle_info
 @END
 
 
-/* Create a device manager */
-@REQ(create_device_manager)
-    unsigned int access;          /* wanted access rights */
-    unsigned int attributes;      /* object attributes */
-@REPLY
-    obj_handle_t handle;          /* handle to the device */
-@END
-
-
 /* Create a device */
 @REQ(create_device)
     obj_handle_t rootdir;         /* root directory */
@@ -4276,7 +4260,7 @@ enum inproc_sync_type
 struct fd_desc
 {
     int type;                           /* fd type, see below */
-    int format;                         /* DMA-BUF fourcc */
+    int format;                         /* Metal pixel format / DMA-BUF fourcc */
     union
     {
         struct
@@ -4285,17 +4269,25 @@ struct fd_desc
             int offset;                 /* plane offset */
             int stride;                 /* plane stride */
         } dma_buf;
+        struct
+        {
+            unsigned int plane;         /* IOSurface plane number */
+            unsigned int width;         /* Metal texture width */
+            unsigned int height;        /* Metal texture height */
+            unsigned int levels;        /* mipmap level count */
+        } mach_port;
     };
 };
 #define FD_NONE       0                 /* object has no fd */
 #define FD_OPAQUE     1                 /* object uses Vulkan OPAQUE_FD */
 #define FD_DMA_BUF    2                 /* object uses Linux DMA-BUF fd */
+#define FD_MACH_PORT  3                 /* object uses macOS mach_port_t / id<MTLTexture> */
 
 
 /* Create a global d3dkmt object */
 @REQ(d3dkmt_object_create)
     unsigned int        type;           /* d3dkmt object type */
-    int                 fd;             /* host specific fd */
+    int                 fd;             /* client unix fd / mach_port_t */
     struct fd_desc      fd_desc;        /* fd-specific metadata */
     unsigned __int64    value;          /* initial value for keyed mutex */
     VARARG(runtime,bytes);              /* client runtime data */
