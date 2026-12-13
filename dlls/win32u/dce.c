@@ -31,6 +31,7 @@
 #include "wine/opengl_driver.h"
 #include "wine/server.h"
 #include "wine/debug.h"
+#include "webview.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(win);
 

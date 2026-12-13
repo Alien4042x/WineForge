@@ -34,14 +34,9 @@
 
 
 /* WineForge-Internal: launcher-compat/epic-launcher-v1. */
-#define WEBVIEW_BLIT_MAX_SIZE (64 * 1024 * 1024)
-extern UINT epic_webview_cursor_id( HCURSOR cursor );
-extern BOOL is_epic_webview_process(void);
+extern UINT get_cursor_resource_id( HCURSOR cursor );
 extern DWORD get_cursor_thread( HCURSOR cursor, DWORD *pid );
-extern BOOL defer_epic_preview_flush( HWND hwnd );
-extern void epic_preview_view_painted( HWND root, HWND view, const RECT *rect );
-extern BOOL is_epic_preview_window( HWND hwnd, BOOL migrate );
-extern BOOL receive_webview_blit( const void *buffer, size_t size );
+extern NTSTATUS get_window_region( HWND hwnd, BOOL surface, HRGN *region, RECT *visible );
 
 /* clipboard.c */
 extern void release_clipboard_owner( HWND hwnd );

@@ -28,6 +28,7 @@ SOURCES = \
 	dibdrv/primitives.c \
 	driver.c \
 	emfdrv.c \
+	epic_preview.c \
 	font.c \
 	freetype.c \
 	gdiobj.c \
@@ -54,5 +55,6 @@ SOURCES = \
 	systray.c \
 	vertical.c \
 	vulkan.c \
+	webview.c \
 	window.c \
 	winstation.c

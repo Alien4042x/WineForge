@@ -36,6 +36,7 @@
 #include "dde.h"
 #include "immdev.h"
 #include "wine/debug.h"
+#include "webview.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(msg);
 WINE_DECLARE_DEBUG_CHANNEL(key);
@@ -2229,8 +2230,8 @@ static LRESULT handle_internal_message( HWND hwnd, UINT msg, WPARAM wparam, LPAR
         return FALSE;
     /* Only the WebView2 owner can resolve the cursor resource. */
     case WM_WINE_WEBVIEW_CURSOR:
-        if (hwnd || lparam || !is_epic_webview_process()) return 0;
-        return epic_webview_cursor_id( UlongToHandle( wparam ) );
+        if (hwnd || lparam) return 0;
+        return webview_cursor_id( UlongToHandle( wparam ) );
     case WM_WINE_IME_NOTIFY:
     {
         HWND ime_hwnd = get_default_ime_window( hwnd );
@@ -3170,7 +3171,7 @@ static int peek_message( MSG *msg, const struct peek_message_filter *filter )
             if (info.msg.message == WM_WINE_WEBVIEW_BLIT)
             {
                 /* Consume only the server copy. Never follow a foreign lParam. */
-                result = !info.msg.hwnd && size == info.msg.wParam && receive_webview_blit( buffer, size );
+                result = !info.msg.hwnd && size == info.msg.wParam && webview_receive_blit( buffer, size );
                 reply_message( &info, result, &info.msg );
                 continue;
             }

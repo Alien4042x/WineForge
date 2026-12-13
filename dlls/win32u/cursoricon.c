@@ -33,6 +33,7 @@
 #include "ntuser_private.h"
 #include "wine/server.h"
 #include "wine/debug.h"
+#include "webview.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(cursor);
 WINE_DECLARE_DEBUG_CHANNEL(icon);
@@ -79,7 +80,7 @@ static struct cursoricon_object *get_icon_ptr( HICON handle )
 /* WineForge-Internal: launcher-compat/epic-launcher-v1.
  * WebView2 owns the cursor object, while the top-level window's driver
  * runs in the host. Return only a system cursor number, never a pointer. */
-UINT epic_webview_cursor_id( HCURSOR cursor )
+UINT get_cursor_resource_id( HCURSOR cursor )
 {
     struct cursoricon_object *obj;
     UINT id = 0;
@@ -91,41 +92,10 @@ UINT epic_webview_cursor_id( HCURSOR cursor )
     return id;
 }
 
-static HCURSOR local_preview_cursor( HCURSOR cursor )
-{
-    DWORD_PTR id = 0;
-    DWORD pid, tid;
-
-    tid = get_cursor_thread( cursor, &pid );
-    if (!tid || pid == GetCurrentProcessId()) return cursor;
-
-    /* Unknown custom cursors and unresponsive owners should not leave a
-     * resize cursor on top of the browser. Preserve local resize handles. */
-    if (!send_internal_message_timeout( pid, tid, WM_WINE_WEBVIEW_CURSOR, HandleToUlong( cursor ),
-                                        0, SMTO_BLOCK | SMTO_ABORTIFHUNG, 25, &id )) id = 0;
-    switch (id)
-    {
-    case IDC_ARROW:
-    case IDC_IBEAM:
-    case IDC_HAND:
-    case IDC_CROSS:
-    case IDC_WAIT:
-    case IDC_APPSTARTING:
-    case IDC_NO:
-    case IDC_HELP:
-        break;
-    default:
-        id = IDC_ARROW;
-    }
-    TRACE( "Epic Preview foreign cursor %p mapped to %lu\n", cursor, (unsigned long)id );
-    return LoadImageW( 0, MAKEINTRESOURCEW( id ), IMAGE_CURSOR, 0, 0, LR_SHARED | LR_DEFAULTSIZE );
-}
-
 BOOL process_wine_setcursor( HWND hwnd, HWND window, HCURSOR handle )
 {
     TRACE( "hwnd %p, window %p, hcursor %p\n", hwnd, window, handle );
-    if (handle && window == hwnd && (is_epic_preview_window( hwnd, FALSE ) || is_epic_preview_window( hwnd, TRUE )))
-        handle = local_preview_cursor( handle );
+    if (handle && window == hwnd) handle = webview_local_cursor( hwnd, handle );
     user_driver->pSetCursor( window, handle );
     return TRUE;
 }
