@@ -630,6 +630,7 @@ HRESULT WINAPI RevokeDragDrop(HWND hwnd)
   HANDLE map;
   IStream *stream;
   IDropTarget *drop_target;
+  DWORD pid;
   HRESULT hr;
 
   TRACE("(%p)\n", hwnd);
@@ -643,6 +644,15 @@ HRESULT WINAPI RevokeDragDrop(HWND hwnd)
   /* no registration data */
   if (!(map = get_droptarget_handle(hwnd)))
     return DRAGDROP_E_NOTREGISTERED;
+
+  /* WineForge-Internal: launcher-compat/epic-launcher-v1.
+   * Like RegisterDragDrop, only operate on the owning process's target.
+   * Both the interface and the mapping handle are process-local. */
+  if (!GetWindowThreadProcessId(hwnd, &pid) || pid != GetCurrentProcessId())
+  {
+    WARN("ignoring foreign drop target on %p\n", hwnd);
+    return DRAGDROP_E_INVALIDHWND;
+  }
 
   drop_target = GetPropW(hwnd, prop_oledroptarget);
   if(drop_target) IDropTarget_Release(drop_target);

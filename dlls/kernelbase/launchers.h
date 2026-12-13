@@ -13,5 +13,9 @@
 #define __WINE_KERNELBASE_LAUNCHERS_H
 
 const WCHAR *get_launcher_process_args( const WCHAR *app_name, const WCHAR *cmd_line );
+#ifdef _WIN64
+/* WineForge-Internal: launcher-compat/epic-launcher-v1. */
+BOOL prepare_epic_preview_command( const WCHAR *app_name, WCHAR **cmd_line );
+#endif
 
 #endif

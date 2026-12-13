@@ -30,6 +30,7 @@
 #include "windef.h"
 #include "winbase.h"
 #include "wingdi.h"
+#include "win32u_private.h"
 #include "ntgdi_private.h"
 #include "wine/debug.h"
 
@@ -581,6 +582,145 @@ BOOL WINAPI NtGdiBitBlt( HDC hdc_dst, INT x_dst, INT y_dst, INT width, INT heigh
 }
 
 
+/* WineForge-Internal: launcher-compat/epic-launcher-v1.
+ * WineForge-Feature: launcher-compat/epic-preview-webview2-v1.
+ * The WebView2 GPU process paints a child of another process's window.
+ * Only the window owner has the macdrv surface. Pass the dirty rectangle,
+ * not a DC or a bitmap handle, and let the owner clip against the live child. */
+struct webview_blit
+{
+    UINT hwnd;
+    RECT rect;
+    BYTE bits[];
+};
+
+static BOOL image_ends_with( const WCHAR *suffix )
+{
+    const UNICODE_STRING *path = &NtCurrentTeb()->Peb->ProcessParameters->ImagePathName;
+    size_t len = path->Length / sizeof(WCHAR), n = lstrlenW( suffix );
+    return len >= n && !wcsnicmp( path->Buffer + len - n, suffix, n );
+}
+
+static BOOL webview_arg( const WCHAR *arg )
+{
+    const UNICODE_STRING *cmd = &NtCurrentTeb()->Peb->ProcessParameters->CommandLine;
+    size_t i, n = lstrlenW( arg ), len = cmd->Length / sizeof(WCHAR);
+    const WCHAR *p = cmd->Buffer;
+    for (i = 0; i + n <= len; i++)
+        if ((!i || p[i - 1] == ' ' || p[i - 1] == '"') && !wcsnicmp( p + i, arg, n ) &&
+            (i + n == len || p[i + n] == ' ' || p[i + n] == '"')) return TRUE;
+    return FALSE;
+}
+
+BOOL is_epic_webview_process(void)
+{
+    return image_ends_with( u"\\msedgewebview2.exe" ) && webview_arg( u"--embedded-browser-webview=1" ) &&
+           (webview_arg( u"--webview-exe-name=EpicGamesLauncher.exe" ) ||
+            webview_arg( u"--webview-exe-name=EpicGamesLauncherMigrate.exe" ));
+}
+
+static BOOL webview_class( HWND hwnd, const WCHAR *expected )
+{
+    WCHAR name[64];
+    UNICODE_STRING str = {0, sizeof(name), name};
+    int len = NtUserGetClassName( hwnd, FALSE, &str );
+    return len && len == lstrlenW( expected ) && !memcmp( name, expected, len * sizeof(WCHAR) );
+}
+
+BOOL is_epic_preview_window( HWND hwnd, BOOL migrate )
+{
+    if (migrate)
+        return image_ends_with( u"\\AppData\\Local\\Epic Games\\Launcher\\EpicGamesLauncherMigrate.exe" ) &&
+               webview_class( hwnd, u"Window Class" );
+    return image_ends_with( u"\\AppData\\Local\\Epic Games\\Launcher\\EpicGamesLauncher.exe" ) &&
+           webview_class( hwnd, u"Tauri Window" );
+}
+
+static HWND webview_root( HWND hwnd, BOOL migrate )
+{
+    HWND root = NtUserGetAncestor( hwnd, GA_ROOT );
+    if (!root || root == hwnd || !webview_class( root, migrate ? u"Window Class" : u"Tauri Window" )) return 0;
+    if (!webview_class( hwnd, u"Chrome_WidgetWin_1" )) return 0;
+    return root;
+}
+
+static size_t webview_blit_size( const RECT *rect )
+{
+    size_t size;
+    if (rect->left < 0 || rect->top < 0 || rect->right > 8192 || rect->bottom > 8192 ||
+        IsRectEmpty( rect )) return 0;
+    size = sizeof(struct webview_blit) + (rect->right - rect->left) * (rect->bottom - rect->top) * 4;
+    return size <= WEBVIEW_BLIT_MAX_SIZE ? size : 0;
+}
+
+BOOL receive_webview_blit( const void *buffer, size_t size )
+{
+    const struct webview_blit *blit = buffer;
+    BITMAPINFO info = {0};
+    int width, height, lines;
+    HWND hwnd, root;
+    HDC dc;
+    BOOL migrate;
+
+    if (!buffer || size < sizeof(*blit) || size != webview_blit_size( &blit->rect )) return FALSE;
+    migrate = image_ends_with( u"\\AppData\\Local\\Epic Games\\Launcher\\EpicGamesLauncherMigrate.exe" );
+    if (!migrate && !image_ends_with( u"\\AppData\\Local\\Epic Games\\Launcher\\EpicGamesLauncher.exe" ))
+        return FALSE;
+    hwnd = UlongToHandle( blit->hwnd );
+    if (!hwnd || !(root = webview_root( hwnd, migrate )) || !is_current_thread_window( root )) return FALSE;
+    if (!(dc = NtUserGetDC( hwnd ))) return FALSE;
+    width = blit->rect.right - blit->rect.left;
+    height = blit->rect.bottom - blit->rect.top;
+    info.bmiHeader.biSize = sizeof(info.bmiHeader);
+    info.bmiHeader.biWidth = width;
+    info.bmiHeader.biHeight = -height;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    lines = NtGdiStretchDIBitsInternal( dc, blit->rect.left, blit->rect.top, width, height,
+                                       0, 0, width, height, blit->bits, &info, DIB_RGB_COLORS,
+                                       SRCCOPY, sizeof(info), size - sizeof(*blit), NULL );
+    NtUserReleaseDC( hwnd, dc );
+    if (!migrate && lines == height) epic_preview_view_painted( root, hwnd, &blit->rect );
+    TRACE( "webview owner %p child %p rect %s lines %d\n", root, hwnd, wine_dbgstr_rect(&blit->rect), lines );
+    return lines == height;
+}
+
+static struct webview_blit *copy_webview_blit( DC *dst_dc, DC *src_dc, const RECT *rect,
+                                              DWORD *pid, DWORD *tid, size_t *size )
+{
+    struct webview_blit *blit = NULL;
+    BITMAPOBJ *obj;
+    const DIBSECTION *dib;
+    HWND hwnd, root;
+    int y, bytes;
+    BOOL migrate;
+
+    if (!image_ends_with( u"\\msedgewebview2.exe" ) ||
+        !webview_arg( u"--type=gpu-process" ) || !webview_arg( u"--embedded-browser-webview=1" ) ||
+        !(*size = webview_blit_size( rect ))) return NULL;
+    migrate = webview_arg( u"--webview-exe-name=EpicGamesLauncherMigrate.exe" );
+    if (!migrate && !webview_arg( u"--webview-exe-name=EpicGamesLauncher.exe" )) return NULL;
+    hwnd = NtUserWindowFromDC( dst_dc->hSelf );
+    if (!hwnd || !(root = webview_root( hwnd, migrate )) || !(*tid = get_window_thread( root, pid )) ||
+        *pid == GetCurrentProcessId()) return NULL;
+    if (!(obj = GDI_GetObjPtr( src_dc->hBitmap, NTGDI_OBJ_BITMAP ))) return NULL;
+    dib = &obj->dib;
+    if (is_bitmapobj_dib( obj ) && dib->dsBm.bmBits && dib->dsBm.bmBitsPixel == 32 &&
+        dib->dsBmih.biCompression == BI_RGB && dib->dsBmih.biHeight < 0 &&
+        rect->right <= dib->dsBm.bmWidth && rect->bottom <= dib->dsBm.bmHeight &&
+        (blit = malloc( *size )))
+    {
+        blit->hwnd = HandleToUlong( hwnd );
+        blit->rect = *rect;
+        bytes = (rect->right - rect->left) * 4;
+        for (y = rect->top; y < rect->bottom; y++)
+            memcpy( blit->bits + (y - rect->top) * bytes, (BYTE *)dib->dsBm.bmBits +
+                    (size_t)y * dib->dsBm.bmWidthBytes + rect->left * 4, bytes );
+    }
+    GDI_ReleaseObj( src_dc->hBitmap );
+    return blit;
+}
+
 /***********************************************************************
  *           NtGdiStretchBlt    (win32u.@)
  */
@@ -590,6 +730,9 @@ BOOL WINAPI NtGdiStretchBlt( HDC hdcDst, INT xDst, INT yDst, INT widthDst, INT h
 {
     BOOL ret = FALSE;
     DC *dcDst, *dcSrc;
+    struct webview_blit *blit = NULL;
+    DWORD pid, tid;
+    size_t size;
 
     if (!rop_uses_src( rop )) return NtGdiPatBlt( hdcDst, xDst, yDst, widthDst, heightDst, rop );
 
@@ -626,7 +769,12 @@ BOOL WINAPI NtGdiStretchBlt( HDC hdcDst, INT xDst, INT yDst, INT widthDst, INT h
               hdcDst, dst.log_x, dst.log_y, dst.log_width, dst.log_height,
               dst.x, dst.y, dst.width, dst.height, wine_dbgstr_rect(&dst.visrect), rop );
 
-        if (!ret)
+        if (!ret && rop == SRCCOPY && dcDst->dce && IsRectEmpty( &dcDst->device_rect ) &&
+            !dcSrc->is_display && !dcDst->hClipRgn && !dcDst->hMetaRgn &&
+            src.width > 0 && src.height > 0 && src.width == dst.width && src.height == dst.height &&
+            src.x == dst.x && src.y == dst.y && EqualRect( &src.visrect, &dst.visrect ))
+            blit = copy_webview_blit( dcDst, dcSrc, &dst.visrect, &pid, &tid, &size );
+        if (!ret && !blit)
         {
             PHYSDEV src_dev = GET_DC_PHYSDEV( dcSrc, pStretchBlt );
             PHYSDEV dst_dev = GET_DC_PHYSDEV( dcDst, pStretchBlt );
@@ -635,6 +783,15 @@ BOOL WINAPI NtGdiStretchBlt( HDC hdcDst, INT xDst, INT yDst, INT widthDst, INT h
         release_dc_ptr( dcSrc );
     }
     release_dc_ptr( dcDst );
+    /* Release both DCs before waiting for the thread that owns the surface. */
+    if (blit)
+    {
+        DWORD_PTR result = 0;
+        ret = send_internal_message_timeout( pid, tid, WM_WINE_WEBVIEW_BLIT, size, (LPARAM)blit,
+                                             SMTO_BLOCK | SMTO_ABORTIFHUNG, 500, &result ) && result;
+        TRACE( "webview sent %zu bytes to %04x:%04x result %d\n", size, pid, tid, ret );
+        free( blit );
+    }
     return ret;
 }
 

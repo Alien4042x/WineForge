@@ -115,6 +115,53 @@ static void update_shape(vImage_Buffer *shape_mask, const BITMAPINFO *shape_info
     }
 }
 
+/* WineForge-Feature: launcher-compat/epic-preview-webview2-v1.
+ * AppKit skips fully transparent pixels. Preview handles its top edge in
+ * the client area, but needs the other three nonclient strips for sizing.
+ * Keep just those strips at the lowest nonzero alpha in the Mac mask. */
+static void preserve_preview_resize_border(struct macdrv_window_surface *surface)
+{
+    static const WCHAR suffix[] = u"\\AppData\\Local\\Epic Games\\Launcher\\EpicGamesLauncher.exe";
+    const UNICODE_STRING *path = &RtlGetCurrentPeb()->ProcessParameters->ImagePathName;
+    unsigned int len = path->Length / sizeof(WCHAR), n = ARRAY_SIZE(suffix) - 1;
+    struct window_surface *header = &surface->header;
+    vImage_Buffer *mask = &surface->shape_mask;
+    struct macdrv_win_data *data;
+    WCHAR buffer[32];
+    UNICODE_STRING name = {0, sizeof(buffer), buffer};
+    RECT window, client;
+    int x, y, width, height;
+    BOOL custom_frame;
+
+    if (!path->Buffer || len < n || wcsnicmp(path->Buffer + len - n, suffix, n)) return;
+    if ((NtUserGetWindowLongW(header->hwnd, GWL_STYLE) & (WS_THICKFRAME | WS_MAXIMIZE | WS_MINIMIZE | WS_CHILD))
+        != WS_THICKFRAME) return;
+    if (!NtUserGetClassName(header->hwnd, FALSE, &name) || wcscmp(buffer, u"Tauri Window")) return;
+
+    if (!(data = get_win_data(header->hwnd))) return;
+    window = data->rects.visible;
+    client = data->rects.client;
+    custom_frame = !data->shaped && EqualRect(&window, &data->rects.window);
+    release_win_data(data);
+
+    width = window.right - window.left;
+    height = window.bottom - window.top;
+    if (!custom_frame || header->rect.left || header->rect.top || IsRectEmpty(&client) ||
+        width > mask->width || height > mask->height || client.top != window.top ||
+        client.left <= window.left || client.right >= window.right || client.bottom >= window.bottom) return;
+    OffsetRect(&client, -window.left, -window.top);
+
+    TRACE("Epic Preview resize border %p %dx%d client %s\n", header->hwnd, width, height, wine_dbgstr_rect(&client));
+    for (y = 0; y < height; y++)
+    {
+        DWORD *row = (DWORD *)((BYTE *)mask->data + y * mask->rowBytes);
+
+        for (x = 0; x < client.left; x++) if (!row[x]) row[x] = 0x01000000;
+        if (y < client.bottom) x = client.right;
+        for (; x < width; x++) if (!row[x]) row[x] = 0x01000000;
+    }
+}
+
 /***********************************************************************
  *              macdrv_surface_flush
  */
@@ -139,7 +186,12 @@ static BOOL macdrv_surface_flush(struct window_surface *window_surface, const RE
         .rowBytes = IOSurfaceGetBytesPerRow(io_surface),
     };
 
-    if (shape_changed && shape_bits) update_shape(&surface->shape_mask, shape_info, shape_bits);
+    if (shape_changed && shape_bits)
+    {
+        update_shape(&surface->shape_mask, shape_info, shape_bits);
+        if (!use_alpha && window_surface->shape_region && window_surface->color_key == CLR_INVALID)
+            preserve_preview_resize_border(surface);
+    }
 
     IOSurfaceLock(io_surface, 0, NULL);
     if (use_alpha)

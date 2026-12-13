@@ -94,9 +94,11 @@ static const WCHAR steam_cef_software_args[] =
 static const WCHAR steam_cef_single_process_args[] =
     L" --disable-gpu --disable-gpu-compositing --single-process --no-sandbox";
 
-static BOOL command_line_has_switch_ci( const WCHAR *command, const WCHAR *option )
+/* Return the first exact switch, or the last value for an option ending in '='. */
+static const WCHAR *find_switch_ci( const WCHAR *command, const WCHAR *option, const WCHAR **value_end )
 {
     SIZE_T length = lstrlenW( option );
+    const WCHAR *match = NULL;
 
     while (command && *command)
     {
@@ -119,9 +121,21 @@ static BOOL command_line_has_switch_ci( const WCHAR *command, const WCHAR *optio
         }
         end = command;
         if (end - start >= 2 && *start == '"' && end[-1] == '"') start++, end--;
-        if ((SIZE_T)(end - start) == length && !wcsnicmp( start, option, length )) return TRUE;
+        if ((SIZE_T)(end - start) < length || wcsnicmp( start, option, length )) continue;
+        if (!value_end)
+        {
+            if ((SIZE_T)(end - start) == length) return start;
+            continue;
+        }
+        match = start + length;
+        *value_end = end;
     }
-    return FALSE;
+    return match;
+}
+
+static BOOL command_line_has_switch_ci( const WCHAR *command, const WCHAR *option )
+{
+    return !!find_switch_ci( command, option, NULL );
 }
 
 static BOOL string_contains_ci( const WCHAR *string, const WCHAR *needle )
@@ -146,6 +160,91 @@ static BOOL process_matches( const WCHAR *app_name, const WCHAR *cmd_line,
              (string_contains_ci( cmd_line, policy->path ) ||
               string_contains_ci( cmd_line, policy->path_alt ))));
 }
+
+#ifdef _WIN64
+/* WineForge-Internal: launcher-compat/epic-launcher-v1.
+ * WineForge-Feature: launcher-compat/epic-preview-webview2-v1.
+ * The WebView2 software swap chain still requires WARP and DirectComposition.
+ * Keep the redirection bitmap for the Preview browser's GDI output. */
+static BOOL is_epic_preview_browser( const WCHAR *app_name, const WCHAR *cmd_line )
+{
+    static const struct { const WCHAR *image, *arg; } hosts[] =
+    {
+        { L"\\AppData\\Local\\Epic Games\\Launcher\\EpicGamesLauncher.exe",
+          L"--webview-exe-name=EpicGamesLauncher.exe" },
+        { L"\\AppData\\Local\\Epic Games\\Launcher\\EpicGamesLauncherMigrate.exe",
+          L"--webview-exe-name=EpicGamesLauncherMigrate.exe" },
+    };
+    static const WCHAR browser[] = L"\\msedgewebview2.exe";
+    const UNICODE_STRING *image = &NtCurrentTeb()->Peb->ProcessParameters->ImagePathName;
+    SIZE_T i, len;
+
+    if (!app_name || !cmd_line) return FALSE;
+    len = lstrlenW( app_name );
+    if (len < ARRAY_SIZE(browser) - 1 || wcsicmp( app_name + len - (ARRAY_SIZE(browser) - 1), browser ))
+        return FALSE;
+    len = image->Length / sizeof(WCHAR);
+    for (i = 0; i < ARRAY_SIZE(hosts); i++)
+    {
+        SIZE_T n = lstrlenW( hosts[i].image );
+        if (len < n || wcsnicmp( image->Buffer + len - n, hosts[i].image, n )) continue;
+        return command_line_has_switch_ci( cmd_line, L"--embedded-browser-webview=1" ) &&
+               command_line_has_switch_ci( cmd_line, hosts[i].arg ) &&
+               !string_contains_ci( cmd_line, L"--type=" );
+    }
+    return FALSE;
+}
+
+BOOL prepare_epic_preview_command( const WCHAR *app_name, WCHAR **cmd_line )
+{
+    static const WCHAR feature[] = L"ForceSWDCompWhenDCompFallbackRequired";
+    static const WCHAR option[] = L"--disable-features=";
+    const WCHAR *command = *cmd_line, *value, *end, *gpu;
+    const WCHAR *item;
+    WCHAR *result;
+    SIZE_T size, pos;
+    BOOL present = FALSE;
+
+    if (!is_epic_preview_browser( app_name, command )) return TRUE;
+    gpu = command_line_has_switch_ci( command, L"--disable-gpu" ) ? L"" : L" --disable-gpu";
+    value = find_switch_ci( command, option, &end );
+    if (value)
+    {
+        if (end - value >= 2 && *value == '"' && end[-1] == '"') value++, end--;
+        for (item = value; item < end; )
+        {
+            const WCHAR *start = item;
+            while (item < end && *item != ',') item++;
+            if (item - start == ARRAY_SIZE(feature) - 1 && !wcsncmp( start, feature, ARRAY_SIZE(feature) - 1 ))
+                present = TRUE;
+            if (item < end) item++;
+        }
+    }
+    if (present && !*gpu) return TRUE;
+    size = lstrlenW( command ) + ARRAY_SIZE(option) + ARRAY_SIZE(feature) + lstrlenW( gpu ) + 1;
+    if (!(result = RtlAllocateHeap( GetProcessHeap(), 0, size * sizeof(WCHAR) ))) return FALSE;
+    /* Preserve WebView2's own list. Chromium uses the last occurrence. */
+    if (present) lstrcpyW( result, command );
+    else if (value)
+    {
+        pos = value - command;
+        memcpy( result, command, pos * sizeof(WCHAR) );
+        lstrcpyW( result + pos, feature );
+        if (value < end) lstrcatW( result, L"," );
+        lstrcatW( result, value );
+    }
+    else
+    {
+        lstrcpyW( result, command );
+        lstrcatW( result, L" " );
+        lstrcatW( result, option );
+        lstrcatW( result, feature );
+    }
+    lstrcatW( result, gpu );
+    *cmd_line = result;
+    return TRUE;
+}
+#endif
 
 const WCHAR *get_launcher_process_args( const WCHAR *app_name, const WCHAR *cmd_line )
 {

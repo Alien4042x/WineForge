@@ -996,6 +996,12 @@ static size_t pack_message( HWND hwnd, UINT message, WPARAM wparam, LPARAM lpara
     data->count = 0;
     switch(message)
     {
+    /* WineForge-Internal: launcher-compat/epic-launcher-v1.
+     * Only the internal thread send carries a packed bitmap. */
+    case WM_WINE_WEBVIEW_BLIT:
+        if (hwnd || !lparam || !wparam || wparam > WEBVIEW_BLIT_MAX_SIZE) data->count = -1;
+        else push_data( data, (const void *)lparam, wparam );
+        return 0;
     case WM_NCCREATE:
     case WM_CREATE:
     {
@@ -2221,6 +2227,10 @@ static LRESULT handle_internal_message( HWND hwnd, UINT msg, WPARAM wparam, LPAR
     case WM_WINE_SETCURSOR:
         FIXME( "Unexpected non-hardware WM_WINE_SETCURSOR message\n" );
         return FALSE;
+    /* Only the WebView2 owner can resolve the cursor resource. */
+    case WM_WINE_WEBVIEW_CURSOR:
+        if (hwnd || lparam || !is_epic_webview_process()) return 0;
+        return epic_webview_cursor_id( UlongToHandle( wparam ) );
     case WM_WINE_IME_NOTIFY:
     {
         HWND ime_hwnd = get_default_ime_window( hwnd );
@@ -3157,6 +3167,13 @@ static int peek_message( MSG *msg, const struct peek_message_filter *filter )
             continue;
         case MSG_OTHER_PROCESS:
             info.flags = ISMEX_SEND;
+            if (info.msg.message == WM_WINE_WEBVIEW_BLIT)
+            {
+                /* Consume only the server copy. Never follow a foreign lParam. */
+                result = !info.msg.hwnd && size == info.msg.wParam && receive_webview_blit( buffer, size );
+                reply_message( &info, result, &info.msg );
+                continue;
+            }
             /* unpack_message may have to reallocate */
             if (buffer == buffer_init)
             {
@@ -3386,6 +3403,18 @@ static BOOL check_internal_bits( UINT mask )
     return signaled;
 }
 
+static void set_queue_masks( BOOL drained, UINT wake_mask, UINT changed_mask )
+{
+    SERVER_START_REQ( set_queue_mask )
+    {
+        req->poll_events = drained;
+        req->wake_mask = wake_mask;
+        req->changed_mask = changed_mask;
+        wine_server_call( req );
+    }
+    SERVER_END_REQ;
+}
+
 static BOOL process_driver_events( UINT events_mask, UINT wake_mask, UINT changed_mask )
 {
     BOOL drained = FALSE;
@@ -3393,16 +3422,7 @@ static BOOL process_driver_events( UINT events_mask, UINT wake_mask, UINT change
     if (check_internal_bits( QS_DRIVER )) drained = user_driver->pProcessEvents( events_mask );
 
     if (drained || !check_queue_masks( wake_mask, changed_mask ))
-    {
-        SERVER_START_REQ( set_queue_mask )
-        {
-            req->poll_events = drained;
-            req->wake_mask = wake_mask;
-            req->changed_mask = changed_mask;
-            wine_server_call( req );
-        }
-        SERVER_END_REQ;
-    }
+        set_queue_masks( drained, wake_mask, changed_mask );
 
     /* process every pending internal hardware messages */
     if (check_internal_bits( QS_HARDWARE ))
@@ -3410,6 +3430,14 @@ static BOOL process_driver_events( UINT events_mask, UINT wake_mask, UINT change
         struct peek_message_filter filter = {.internal = TRUE};
         MSG msg;
         peek_message( &msg, &filter );
+
+        /* An internal cursor lookup can run a nested wait for QS_SMRESULT.
+         * Restore the outer wait before going back to sleep. */
+        if ((wake_mask || changed_mask) && !check_queue_masks( wake_mask, changed_mask ))
+        {
+            TRACE( "Restoring queue masks %x/%x after internal hardware message\n", wake_mask, changed_mask );
+            set_queue_masks( FALSE, wake_mask, changed_mask );
+        }
     }
 
     return is_queue_signaled();

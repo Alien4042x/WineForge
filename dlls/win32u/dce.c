@@ -623,6 +623,10 @@ void window_surface_flush( struct window_surface *surface )
     RECT dirty = surface->rect, bounds;
     void *color_bits;
 
+    /* WineForge-Internal: launcher-compat/epic-launcher-v1.
+     * Keep accumulated damage until the new WebViews can be presented together. */
+    if (defer_epic_preview_flush( surface->hwnd )) return;
+
     window_surface_lock( surface );
 
     /* align bounds / dirty rect to help with 1bpp shape bitmap updates */

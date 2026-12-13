@@ -20,6 +20,13 @@ Source identity:
 wine-12.0-rc2 (WineForge 0.6.11)
 ```
 
+## Hedera Project
+
+[Box64 for Wine on macOS](https://github.com/Alien4042x/box64) is our experimental
+port of Box64 for native ARM64 Wine on Apple Silicon. Box64EC runs x86-64 Windows
+code through ARM64EC, and WowBox64 runs 32-bit x86 code through WoW64. The
+[build guide](https://github.com/Alien4042x/box64#build) covers both providers.
+
 ## Native macOS fullscreen
 
 WineForge's native fullscreen integration requires **macOS 27 Golden Gate or
@@ -281,12 +288,17 @@ Steam is supported for storefront, library, download, and game launch workflows.
 
 ### Epic Games Launcher
 
-Epic Games Launcher is supported for storefront, download, install, and game launch workflows.
+Classic Epic uses Unreal and CEF. Store browsing, downloads, installation
+and game launches have been tested. The Friends panel can turn black or
+stop responding. Restart the launcher if this happens. EOS overlay
+rendering remains unresolved.
 
-**Known limitation:** opening the Friends/chat panel can leave a black or
-unresponsive window and block the launcher UI. If this happens, fully close
-Epic Games Launcher and restart it. The EOS overlay rendering issue remains
-unresolved.
+Epic Games Launcher Preview and its migration helper use WebView2.
+Tests with Preview 0.134.0 covered the library, social panel, window
+controls and all eight resize directions. Resizing can briefly disrupt
+the image. Among Us reached its main menu through the Epic launch URI.
+Downloads and migration from a live classic installation remain unverified
+on Preview.
 
 ### EA App
 

@@ -591,6 +591,20 @@ BOOL WINAPI DECLSPEC_HOTPATCH CreateProcessInternalW( HANDLE token, const WCHAR 
         }
         if (old_cmdline != cmd_line) HeapFree( GetProcessHeap(), 0, old_cmdline );
     }
+#ifdef _WIN64
+    /* WineForge-Internal: launcher-compat/epic-launcher-v1. */
+    else
+    {
+        WCHAR *old_cmdline = tidy_cmdline;
+
+        if (!prepare_epic_preview_command( app_name, &tidy_cmdline ))
+        {
+            status = STATUS_NO_MEMORY;
+            goto done;
+        }
+        if (old_cmdline != tidy_cmdline && old_cmdline != cmd_line) HeapFree( GetProcessHeap(), 0, old_cmdline );
+    }
+#endif
 
     /* Warn if unsupported features are used */
 

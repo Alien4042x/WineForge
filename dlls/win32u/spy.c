@@ -1127,7 +1127,8 @@ static const char * const CCMMessageTypeNames[SPY_MAX_CCMMSGNUM + 1] =
     "CCM_SETNOTIFYWINDOW"
 };
 
-#define SPY_MAX_WINEMSGNUM   (WM_WINE_SETPIXELFORMAT - WM_WINE_DESTROYWINDOW)
+/* WineForge-Internal: launcher-compat/epic-launcher-v1. */
+#define SPY_MAX_WINEMSGNUM   (WM_WINE_WEBVIEW_BLIT - WM_WINE_DESTROYWINDOW)
 static const char * const WINEMessageTypeNames[SPY_MAX_WINEMSGNUM + 1] =
 {
     "WM_WINE_DESTROYWINDOW",
@@ -1148,6 +1149,8 @@ static const char * const WINEMessageTypeNames[SPY_MAX_WINEMSGNUM + 1] =
     "WM_WINE_SWAPCHAIN_DESTROY",
     "WM_WINE_SWAPCHAIN_INVALIDATE",
     "WM_WINE_SETPIXELFORMAT",
+    "WM_WINE_WEBVIEW_CURSOR",
+    "WM_WINE_WEBVIEW_BLIT",
 };
 
 #define SPY_MAX_WINE_DRIVER_MSGNUM (WM_WINE_SETCURSOR - WM_WINE_CLIPCURSOR)
