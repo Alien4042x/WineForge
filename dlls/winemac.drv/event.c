@@ -36,7 +36,6 @@ static const char *dbgstr_event(int type)
 {
     static const char * const event_names[] = {
         "APP_QUIT_REQUESTED",
-        "CLIENT_SURFACE_PRESENTED", /* CW HACK 22435 */
         "DISPLAYS_CHANGED",
         "HOTKEY_PRESS",
         "KEY_PRESS",
@@ -57,6 +56,7 @@ static const char *dbgstr_event(int type)
         "WINDOW_FRAME_CHANGED",
         "WINDOW_RESIZE_ENDED",
         "WINDOW_RESTORE_REQUESTED",
+        "METAL_RESTORE", /* WineForge-Internal: hedera-metal-surface-v1. */
     };
     C_ASSERT(ARRAYSIZE(event_names) == NUM_EVENT_TYPES);
 
@@ -87,7 +87,7 @@ static macdrv_event_mask get_event_mask(DWORD mask)
     if (mask & QS_POSTMESSAGE)
     {
         event_mask |= event_mask_for_type(APP_QUIT_REQUESTED);
-        event_mask |= event_mask_for_type(CLIENT_SURFACE_PRESENTED); /* CW HACK 22435 */
+        event_mask |= event_mask_for_type(METAL_RESTORE);
         event_mask |= event_mask_for_type(DISPLAYS_CHANGED);
         event_mask |= event_mask_for_type(LOST_PASTEBOARD_OWNERSHIP);
         event_mask |= event_mask_for_type(STATUS_ITEM_MOUSE_BUTTON);
@@ -292,11 +292,11 @@ void macdrv_handle_event(const macdrv_event *event)
 
     switch (event->type)
     {
+    case METAL_RESTORE:
+        hedera_restore_surface(event->metal_restore);
+        break;
     case APP_QUIT_REQUESTED:
         macdrv_app_quit_requested(event);
-        break;
-    case CLIENT_SURFACE_PRESENTED:    /* CW HACK 22435 */
-        macdrv_client_surface_presented(event);
         break;
     case DISPLAYS_CHANGED:
         macdrv_displays_changed(event);

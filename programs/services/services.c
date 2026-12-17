@@ -41,10 +41,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(service);
 
 struct scmdatabase *active_database;
 
-/* WineForge-Internal: launcher-compat/rockstar-service-pipe-timeout-v1.
- * RockstarService under Rosetta can take longer than the default 10 seconds
- * to connect back to the SCM pipe. */
-DWORD service_pipe_timeout = 40000;
+DWORD service_pipe_timeout = 10000;
 DWORD service_kill_timeout = 60000;
 static DWORD default_preshutdown_timeout = 180000;
 static DWORD autostart_delay = 120000;
@@ -53,17 +50,6 @@ static HKEY service_current_key = NULL;
 static HANDLE job_object, job_completion_port;
 
 static const BOOL is_win64 = (sizeof(void *) > sizeof(int));
-
-static BOOL wcsistr( const WCHAR *str, const WCHAR *substr )
-{
-    SIZE_T len = lstrlenW( substr );
-
-    if (!len) return TRUE;
-    for (; *str; str++)
-        if (!wcsnicmp( str, substr, len ))
-            return TRUE;
-    return FALSE;
-}
 
 static BOOL env_var_name_matches( const WCHAR *entry, const WCHAR *name )
 {
@@ -130,29 +116,35 @@ static void *clone_environment_with_var( const void *base_env, const WCHAR *name
     return env;
 }
 
-static BOOL is_epic_updater_image( const WCHAR *path )
+/* Match the configured service executable, excluding executable names in arguments. */
+static BOOL service_image_ends_with( const WCHAR *path, const WCHAR *suffix )
 {
-    static const WCHAR suffix[] =
-        L"\\Epic Games\\Launcher\\Portal\\Binaries\\Win64\\EpicGamesUpdater.exe";
-    const WCHAR *end;
-    SIZE_T length = ARRAY_SIZE(suffix) - 1, i;
+    const WCHAR *end, *cursor;
+    SIZE_T length = wcslen( suffix ), i;
 
     if (!path) return FALSE;
     while (*path == ' ' || *path == '\t') ++path;
-    end = path + wcslen(path);
-    while (end > path && (end[-1] == ' ' || end[-1] == '\t')) --end;
-    if (end - path >= 2 && *path == '"' && end[-1] == '"')
+    if (*path == '"')
     {
-        ++path;
-        --end;
+        end = wcschr( ++path, '"' );
+        if (!end || (end[1] && end[1] != ' ' && end[1] != '\t')) return FALSE;
+    }
+    else
+    {
+        end = path + wcslen( path );
+        while (end > path && (end[-1] == ' ' || end[-1] == '\t')) --end;
+        for (cursor = path; end - cursor > 4; ++cursor)
+        {
+            if (*cursor == '"' || (!wcsnicmp( cursor, L".exe", 4 ) &&
+                                   (cursor[4] == ' ' || cursor[4] == '\t'))) return FALSE;
+        }
     }
     if ((SIZE_T)(end - path) < length) return FALSE;
     path = end - length;
     for (i = 0; i < length; ++i)
     {
-        WCHAR a = path[i], b = suffix[i];
-        if (a == '/') a = '\\';
-        if (towupper(a) != towupper(b)) return FALSE;
+        WCHAR c = path[i] == '/' ? '\\' : path[i];
+        if (towupper( c ) != towupper( suffix[i] )) return FALSE;
     }
     return TRUE;
 }
@@ -160,7 +152,7 @@ static BOOL is_epic_updater_image( const WCHAR *path )
 static void *get_epic_updater_environment( void **free_env )
 {
     static const WCHAR *names[] = {L"GRAPHICS_BACKEND", L"ACTIVE_GRAPHICS_BACKEND",
-                                  L"WFDXCOMPAT_RUNTIME_DIR", L"D3DMETAL_RUNTIME_DIR"};
+                                  L"DXMT_RUNTIME_DIR", L"MULLION_RUNTIME_DIR", L"D3DMETAL_RUNTIME_DIR"};
     void *copy = NULL, *next;
     WCHAR *value;
     DWORD size, length, error;
@@ -208,7 +200,9 @@ failed:
 static void *get_service_process_environment( const WCHAR *path, DWORD service_argc, LPCWSTR *service_argv,
                                               void **free_env )
 {
-    static const WCHAR eosh_hostW[] = L"EpicOnlineServicesHost.exe";
+    static const WCHAR updaterW[] =
+        L"\\Epic Games\\Launcher\\Portal\\Binaries\\Win64\\EpicGamesUpdater.exe";
+    static const WCHAR eosh_hostW[] = L"\\EpicOnlineServicesHost.exe";
     static const WCHAR client_idW[] = L"--clientId=";
     static const WCHAR eos_session_guidW[] = L"EOS_SESSION_GUID";
     const WCHAR *client_id;
@@ -217,11 +211,12 @@ static void *get_service_process_environment( const WCHAR *path, DWORD service_a
 
     /* CreateEnvironmentBlock deliberately excludes parent application settings.
      * Keep this updater's WineForge runtime identity for its commandlet only. */
-    if (is_win64 && is_epic_updater_image(path))
+    if (is_win64 && service_image_ends_with( path, updaterW ))
         return get_epic_updater_environment(free_env);
 
-    if (!path || !wcsistr( path, eosh_hostW )) return environment;
-    if (!(client_id = find_service_arg_value( service_argc, service_argv, client_idW ))) return environment;
+    if (!service_image_ends_with( path, eosh_hostW )) return environment;
+    if (!(client_id = find_service_arg_value( service_argc, service_argv, client_idW )) || !*client_id)
+        return environment;
 
     if ((*free_env = clone_environment_with_var( environment, eos_session_guidW, client_id )))
     {

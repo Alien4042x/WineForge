@@ -66,10 +66,30 @@ struct unwind_builtin_dll_params
     CONTEXT                    *context;
 };
 
-struct pe_module_loaded_params
+/* WineForge-Internal: arm64/dxmt-pe-import-alias-v2. */
+struct resolve_graphics_runtime_module_params
 {
-    void *start;
-    void *end;
+    const WCHAR *name;
+    WCHAR       *path;
+    SIZE_T       path_size;
+    SIZE_T       required_size;
+    USHORT       machine;
+    USHORT       wfdx; /* output, occupies padding in the 64-bit call */
+};
+
+struct resolve_graphics_runtime_module_params32
+{
+    UINT32 name;
+    UINT32 path;
+    UINT32 path_size;
+    UINT32 required_size;
+    USHORT machine;
+};
+
+/* WineForge-Internal: arm64/optional-apple-x64. Only the ARM64EC loader calls this. */
+struct arm64ec_provider_params
+{
+    WCHAR path[1100];
 };
 
 enum ntdll_unix_funcs
@@ -82,9 +102,9 @@ enum ntdll_unix_funcs
     unix_wine_server_handle_to_fd,
     unix_wine_spawnvp,
     unix_system_time_precise,
-#if defined(__x86_64__)
-    unix_pe_module_loaded,
-#endif
+    unix_resolve_graphics_runtime_module,
+    unix_arm64ec_provider,
+    unix_funcs_count,
 };
 
 extern unixlib_handle_t __wine_unixlib_handle;

@@ -210,8 +210,10 @@ static INT macdrv_GetDeviceCaps(PHYSDEV dev, INT cap)
 }
 
 
+/* WineForge-Internal: truevsync. */
 static const struct user_driver_funcs macdrv_funcs =
 {
+    .dc_funcs.pExtEscape = hedera_escape,
     .dc_funcs.pCreateCompatibleDC = macdrv_CreateCompatibleDC,
     .dc_funcs.pCreateDC = macdrv_CreateDC,
     .dc_funcs.pDeleteDC = macdrv_DeleteDC,

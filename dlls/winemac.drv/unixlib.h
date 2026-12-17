@@ -41,9 +41,15 @@ struct init_params
     struct localized_string *strings;
     UINT64 app_icon_callback;
     UINT64 app_quit_request_callback;
-    UINT64 regcreateopenkeyexa_callback;
-    UINT64 regqueryvalueexa_callback;
-    UINT64 regsetvalueexa_callback;
+    UINT64 hedera_callback;
+};
+
+/* WineForge-Internal: hedera-metal-v1. */
+struct hedera_msg
+{
+    struct dispatch_callback_params dispatch;
+    UINT64 op;
+    UINT64 arg[9];
 };
 
 /* macdrv_quit_result params */
@@ -65,46 +71,6 @@ struct app_quit_request_params
 {
     struct dispatch_callback_params dispatch;
     UINT flags;
-};
-
-struct regcreateopenkeyexa_params
-{
-    struct dispatch_callback_params dispatch;
-    UINT32 create;
-    UINT32 hkey;
-    UINT64 name;
-    UINT32 reserved;
-    UINT64 class;
-    UINT32 options;
-    UINT32 access;
-    UINT64 security;
-    UINT64 retkey;
-    UINT64 disposition;
-    UINT32 result;
-};
-
-struct regqueryvalueexa_params
-{
-    struct dispatch_callback_params dispatch;
-    UINT32 hkey;
-    UINT64 name;
-    UINT64 reserved;
-    UINT64 type;
-    UINT64 data;
-    UINT64 count;
-    UINT32 result;
-};
-
-struct regsetvalueexa_params
-{
-    struct dispatch_callback_params dispatch;
-    UINT32 hkey;
-    UINT64 name;
-    UINT32 reserved;
-    UINT32 type;
-    UINT64 data;
-    UINT32 count;
-    UINT32 result;
 };
 
 /* macdrv_dnd_query_exited params */

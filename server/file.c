@@ -22,6 +22,7 @@
 
 #include <assert.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
@@ -275,11 +276,29 @@ static struct fd *file_get_fd( struct object *obj )
     return (struct fd *)grab_object( file->fd );
 }
 
-struct security_descriptor *mode_to_sd( mode_t mode, const struct sid *user, const struct sid *group )
+/* The launcher's installer expects the default shared install directory
+ * to expose its group access as BUILTIN\\Users. Other paths keep their SID. */
+static int is_epic_install_path( int fd )
+{
+#if defined(__APPLE__) && defined(F_GETPATH)
+    static const char install_dir[] = "/drive_c/Program Files (x86)/Epic Games/Launcher";
+    char path[PATH_MAX];
+    const char *match;
+
+    if (fcntl( fd, F_GETPATH, path ) == -1) return 0;
+    if (!(match = strstr( path, install_dir ))) return 0;
+    return !match[sizeof(install_dir) - 1] || match[sizeof(install_dir) - 1] == '/';
+#else
+    return 0;
+#endif
+}
+
+struct security_descriptor *mode_to_sd( int fd, mode_t mode, const struct sid *user, const struct sid *group )
 {
     struct security_descriptor *sd;
     unsigned char flags;
     size_t dacl_size;
+    int mirror_group = (mode & S_IRWXG) && !equal_sid( group, &builtin_users_sid ) && is_epic_install_path( fd );
     struct ace *ace;
     struct acl *dacl;
     char *ptr;
@@ -293,7 +312,7 @@ struct security_descriptor *mode_to_sd( mode_t mode, const struct sid *user, con
     if (mode & S_IRWXG)
     {
         dacl_size += sizeof(*ace) + sid_len( group );
-        if (!equal_sid( group, &builtin_users_sid ))
+        if (mirror_group)
             dacl_size += sizeof(*ace) + sid_len( &builtin_users_sid );
     }
     if (mode & S_IRWXO) dacl_size += sizeof(*ace) + sid_len( &world_sid );
@@ -324,7 +343,7 @@ struct security_descriptor *mode_to_sd( mode_t mode, const struct sid *user, con
     if (mode & S_IRWXG)
     {
         dacl->count++;
-        if (!equal_sid( group, &builtin_users_sid ))
+        if (mirror_group)
             dacl->count++;
     }
     if (mode & S_IRWXO) dacl->count++;
@@ -356,23 +375,14 @@ struct security_descriptor *mode_to_sd( mode_t mode, const struct sid *user, con
     }
     if (mode & S_IRWXG)
     {
-        /* Primary group ACE, plus Epic install-dir compatibility for BUILTIN\Users below. */
-        ace = set_ace( ace_next( ace ), group, ACCESS_ALLOWED_ACE_TYPE, flags, WRITE_DAC | WRITE_OWNER );
-        if (mode & S_IRGRP) ace->mask |= FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
-        if (mode & S_IWGRP) ace->mask |= FILE_GENERIC_WRITE | DELETE | FILE_DELETE_CHILD;
+        unsigned int access = 0;
 
-        if (!equal_sid( group, &builtin_users_sid ))
-        {
-            /*
-             * WineForge launcher-compat: mirror group access through BUILTIN\Users.
-             * WineForge-Internal: launcher-compat/epic-launcher-v1.
-             * WineForge-Feature: launcher-compat/epic-install-builtin-users-acl-v1.
-             */
-            ace = set_ace( ace_next( ace ), &builtin_users_sid, ACCESS_ALLOWED_ACE_TYPE,
-                           flags, WRITE_DAC | WRITE_OWNER );
-            if (mode & S_IRGRP) ace->mask |= FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
-            if (mode & S_IWGRP) ace->mask |= FILE_GENERIC_WRITE | DELETE | FILE_DELETE_CHILD;
-        }
+        if (mode & S_IRGRP) access |= FILE_GENERIC_READ;
+        if (mode & S_IWGRP) access |= FILE_GENERIC_WRITE | DELETE | FILE_DELETE_CHILD;
+        if (mode & S_IXGRP) access |= FILE_GENERIC_EXECUTE;
+        ace = set_ace( ace_next( ace ), group, ACCESS_ALLOWED_ACE_TYPE, flags, access );
+        if (mirror_group)
+            ace = set_ace( ace_next( ace ), &builtin_users_sid, ACCESS_ALLOWED_ACE_TYPE, flags, access );
     }
     if (mode & S_IRWXO)
     {
@@ -400,11 +410,11 @@ static struct security_descriptor *file_get_sd( struct object *obj )
         return obj->sd;
 
     /* mode and uid the same? if so, no need to re-generate security descriptor */
-    if (obj->sd && (st.st_mode & (S_IRWXU|S_IRWXO)) == (file->mode & (S_IRWXU|S_IRWXO)) &&
+    if (obj->sd && (st.st_mode & (S_IRWXU|S_IRWXG|S_IRWXO)) == (file->mode & (S_IRWXU|S_IRWXG|S_IRWXO)) &&
         (st.st_uid == file->uid))
         return obj->sd;
 
-    sd = mode_to_sd( st.st_mode,
+    sd = mode_to_sd( unix_fd, st.st_mode,
                      security_unix_uid_to_sid( st.st_uid ),
                      token_get_primary_group( current->process->token ));
     if (!sd) return obj->sd;

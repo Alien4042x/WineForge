@@ -24,6 +24,10 @@
 
 #include "config.h"
 
+#if defined(__APPLE__) && defined(__aarch64__)
+#include "wine/darwin_page_mode.h"
+#endif
+
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -292,29 +296,17 @@ static WORD get_alt_machine( WORD machine )
     }
 }
 
-/* WineForge-Internal: diagnostics/keep-dll-path-setup-free-of-early-tracing-v1.
- * init_paths() runs before the thread-data key and shared user data exist.
- * Debug headers may need both, so do not log during DLL path construction.
- */
+/* Called before thread data and SharedUserData are ready for debug tracing. */
 static void set_dll_path(void)
 {
     char *p, *path = getenv( "WINEDLLPATH" );
-#if defined(__APPLE__) && defined(__x86_64__)
-    char *d3dmetal_path = get_d3dmetal_dll_path();
-#endif
     int i, count = 0;
 
     if (path) for (p = path, count = 1; *p; p++) if (*p == ':') count++;
-#if defined(__APPLE__) && defined(__x86_64__)
-    if (d3dmetal_path) count++;
-#endif
 
     dll_paths = malloc( (count + 2) * sizeof(*dll_paths) );
     count = 0;
 
-#if defined(__APPLE__) && defined(__x86_64__)
-    if (d3dmetal_path) dll_paths[count++] = d3dmetal_path;
-#endif
     if (!build_dir) dll_paths[count++] = dll_dir;
 
     if (path)
@@ -326,7 +318,6 @@ static void set_dll_path(void)
 
     for (i = 0; i < count; i++) dll_path_maxlen = max( dll_path_maxlen, strlen(dll_paths[i]) );
     dll_paths[count] = NULL;
-
 }
 
 
@@ -458,6 +449,27 @@ char *get_alternate_wineloader( WORD machine )
 }
 
 
+#if defined(__APPLE__) && defined(__aarch64__)
+/* darwin-arm64/exec-copied-environment-on-efault-v1.
+ * After Wine's native environment setup, Darwin may reject an execv() with
+ * EFAULT even though the loader path and arguments are readable. Keep the
+ * normal exec path. On that specific failure retry with independent storage
+ * for the inherited environment strings. */
+static void retry_exec_with_copied_env( const char *path, char *const argv[] )
+{
+    char **copy;
+    size_t count = 0, i;
+
+    while (environ[count]) count++;
+    if (!(copy = calloc( count + 1, sizeof(*copy) ))) return;
+    for (i = 0; i < count; i++)
+        if (!(copy[i] = strdup( environ[i] ))) break;
+    if (i == count) execve( path, argv, copy );
+    for (i = 0; i < count; i++) free( copy[i] );
+    free( copy );
+}
+#endif
+
 static void preloader_exec( char **argv )
 {
 #ifdef HAVE_WINE_PRELOADER
@@ -474,14 +486,22 @@ static void preloader_exec( char **argv )
     execv( argv[0], argv );
     free( argv[0] );
 #elif defined(__APPLE__) && defined(__aarch64__)
-    posix_spawnattr_t attr;
-    posix_spawnattr_init( &attr );
-    posix_spawnattr_setflags( &attr, POSIX_SPAWN_SETEXEC );
-    posix_spawnattr_set_4k_page_size_np( &attr );
-    posix_spawn( NULL, argv[1], NULL, &attr, argv + 1, *_NSGetEnviron() );
-    posix_spawnattr_destroy( &attr );
+    if (__builtin_available(macOS 26.0, *))
+    {
+        posix_spawnattr_t attr;
+        if (darwin_should_use_4k_pages() && !posix_spawnattr_init( &attr ))
+        {
+            if (!posix_spawnattr_setflags( &attr, POSIX_SPAWN_SETEXEC ) &&
+                !posix_spawnattr_set_4k_page_size_np( &attr ))
+                posix_spawn( NULL, argv[1], NULL, &attr, argv + 1, *_NSGetEnviron() );
+            posix_spawnattr_destroy( &attr );
+        }
+    }
 #endif
     execv( argv[1], argv + 1 );
+#if defined(__APPLE__) && defined(__aarch64__)
+    if (errno == EFAULT) retry_exec_with_copied_env( argv[1], argv + 1 );
+#endif
 }
 
 /* exec the appropriate wine loader for the specified machine */
@@ -1009,96 +1029,55 @@ static NTSTATUS unwind_builtin_dll( void *args )
 
 #endif /* SO_DLLS_SUPPORTED */
 
-#if defined(__APPLE__) && defined(__x86_64__)
-static pthread_once_t d3dmetal_non_native_once = PTHREAD_ONCE_INIT;
-static void *d3dmetal_non_native_lib;
-void *libd3dshared_load_addr = NULL, *libd3dshared_code_end = NULL;
-static void (*register_non_native_code_region)( void *, void * );
-static BOOL (*supports_non_native_code_regions)(void);
 
-/* WineForge-Internal: d3dmetal-code-region-runtime-dir-v1. */
-static BOOL macos_supports_d3dmetal_code_regions(void)
+/* WineForge-Internal: arm64/optional-apple-x64.
+ * This pair belongs to the CPU provider, independent of graphics selection.
+ * Resolve once while loading ntdll, before the first guest instruction. */
+#if defined(__APPLE__) && defined(__aarch64__)
+static char apple_x64_pe[PATH_MAX], apple_x64_unix[PATH_MAX];
+
+static BOOL apple_x64_file( char *path, const char *root, const char *file )
 {
-    if (__builtin_available( macOS 14.0, * )) return TRUE;
-    return FALSE;
-}
-
-static char *try_d3dmetal_runtime_path( const char *runtime_dir, const char *relative_path )
-{
-    char *path;
-
-    if (!runtime_dir || !runtime_dir[0]) return NULL;
-    if (asprintf( &path, "%s/%s", runtime_dir, relative_path ) == -1) return NULL;
-    if (!access( path, R_OK )) return path;
-    free( path );
-    return NULL;
-}
-
-static char *resolve_libd3dshared_path(void)
-{
-    const char *runtime_dir = getenv( "D3DMETAL_RUNTIME_DIR" );
-    char *runtime_path;
-
-    if ((runtime_path = try_d3dmetal_runtime_path( runtime_dir, "external/libd3dshared.dylib" ))) return runtime_path;
-    if ((runtime_path = try_d3dmetal_runtime_path( runtime_dir, "libd3dshared.dylib" ))) return runtime_path;
-    return NULL;
-}
-
-static void init_d3dmetal_non_native_support(void)
-{
-    char *path;
-
-    if (!d3dmetal_graphics_backend_enabled() || !macos_supports_d3dmetal_code_regions()) return;
-
-    if (!(path = resolve_libd3dshared_path())) return;
-
-    d3dmetal_non_native_lib = dlopen( path, RTLD_LOCAL );
-    if (d3dmetal_non_native_lib)
-    {
-        Dl_info dli;
-
-        register_non_native_code_region = dlsym( d3dmetal_non_native_lib, "register_non_native_code_region" );
-        supports_non_native_code_regions = dlsym( d3dmetal_non_native_lib, "supports_non_native_code_regions" );
-
-        if (supports_non_native_code_regions && dladdr( supports_non_native_code_regions, &dli ))
-        {
-            unsigned long code_size = 0;
-
-            libd3dshared_load_addr = dli.dli_fbase;
-            libd3dshared_code_end = (char *)libd3dshared_load_addr + (getsegmentdata( dli.dli_fbase, "__TEXT", &code_size ) ? code_size : 0);
-        }
-
-        TRACE( "loaded libd3dshared.dylib from %s, non-native code regions %s\n",
-               debugstr_a(path),
-               supports_non_native_code_regions && supports_non_native_code_regions() ? "supported" : "not supported" );
-    }
-    else WARN( "failed to load libd3dshared.dylib from %s: %s\n", debugstr_a(path), dlerror() );
-
-    free( path );
-}
-
-/* CW HACK 22434 */
-static NTSTATUS pe_module_loaded( void *args )
-{
-    struct pe_module_loaded_params *params = args;
-
-    pthread_once( &d3dmetal_non_native_once, init_d3dmetal_non_native_support );
-    if (register_non_native_code_region && supports_non_native_code_regions && supports_non_native_code_regions())
-    {
-        TRACE( "registering non-native PE code region %p-%p\n", params->start, params->end );
-        register_non_native_code_region( params->start, params->end );
-        return STATUS_SUCCESS;
-    }
-    return STATUS_NOT_SUPPORTED;
-}
-#elif defined(__x86_64__)
-/* CW HACK 22434 */
-static NTSTATUS pe_module_loaded( void *args )
-{
-    return STATUS_NOT_SUPPORTED;
+    struct stat st;
+    int n = snprintf( path, PATH_MAX, "%s/%s", root, file );
+    return n > 0 && n < PATH_MAX && !lstat( path, &st ) && S_ISREG(st.st_mode) && !access( path, R_OK );
 }
 #endif
 
+static NTSTATUS unixcall_arm64ec_provider( void *args )
+{
+#if defined(__APPLE__) && defined(__aarch64__)
+    struct arm64ec_provider_params *params = args;
+    static const WCHAR prefix[] = u"\\\\?\\unix";
+    const char *choice = getenv( "WINE_X64_TRANSLATOR" );
+    const char *root = getenv( "CROSSARCH_RUNTIME_DIR" );
+    char framework[PATH_MAX];
+    size_t i, n, start = ARRAY_SIZE(prefix) - 1;
+
+    if (!is_arm64ec() || !params) return STATUS_INVALID_PARAMETER;
+    if (!choice || !choice[0]) return STATUS_SUCCESS;  /* preserve the registry default */
+    if (!strcmp( choice, "box64ec" ))
+    {
+        static const WCHAR box[] = u"C:\\windows\\system32\\box64ec.dll";
+        memcpy( params->path, box, sizeof(box) );
+        return STATUS_SUCCESS;
+    }
+    if (strcmp( choice, "apple" )) return STATUS_INVALID_PARAMETER;
+    if (!root || root[0] != '/' ||
+        !apple_x64_file( framework, root, "external/CrossArchitecture.framework/Versions/A/CrossArchitecture" ) ||
+        !apple_x64_file( apple_x64_unix, root, "wine/aarch64-unix/libcrossarchitecture.so" ) ||
+        !apple_x64_file( apple_x64_pe, root, "wine/aarch64-windows/libcrossarchitecture.dll" ))
+        return STATUS_DLL_NOT_FOUND;
+    if (strlen(apple_x64_pe) + ARRAY_SIZE(prefix) > ARRAY_SIZE(params->path))
+        return STATUS_NAME_TOO_LONG;
+    memcpy( params->path, prefix, sizeof(prefix) );
+    n = ntdll_umbstowcs( apple_x64_pe, strlen(apple_x64_pe), params->path + start, strlen(apple_x64_pe) );
+    if (!n) return STATUS_OBJECT_PATH_INVALID;
+    for (i = start; i < start + n; i++) if (params->path[i] == '/') params->path[i] = '\\';
+    params->path[start + n] = 0;
+#endif
+    return STATUS_SUCCESS;
+}
 
 static const unixlib_entry_t unix_call_funcs[] =
 {
@@ -1110,19 +1089,36 @@ static const unixlib_entry_t unix_call_funcs[] =
     unixcall_wine_server_handle_to_fd,
     unixcall_wine_spawnvp,
     system_time_precise,
-#if defined(__x86_64__)
-    pe_module_loaded,
-#endif
+    wineforge_resolve_graphics_runtime_module,
+    unixcall_arm64ec_provider,
 };
+C_ASSERT( ARRAY_SIZE(unix_call_funcs) == unix_funcs_count );
 
 
 #ifdef _WIN64
 
 static NTSTATUS wow64_load_so_dll( void *args ) { return STATUS_INVALID_IMAGE_FORMAT; }
 static NTSTATUS wow64_unwind_builtin_dll( void *args ) { return STATUS_UNSUCCESSFUL; }
-#if defined(__x86_64__)
-static NTSTATUS wow64_pe_module_loaded( void *args ) { return STATUS_NOT_SUPPORTED; }
-#endif
+
+/* WineForge-Internal: arm64/dxmt-wow64-import-alias-v1. */
+C_ASSERT( sizeof(struct resolve_graphics_runtime_module_params32) == 20 );
+C_ASSERT( offsetof(struct resolve_graphics_runtime_module_params32, machine) == 16 );
+
+static NTSTATUS wow64_resolve_graphics_runtime_module( void *args )
+{
+    struct resolve_graphics_runtime_module_params32 *params32 = args;
+    struct resolve_graphics_runtime_module_params params =
+    {
+        .name = (const WCHAR *)(UINT_PTR)params32->name,
+        .path = (WCHAR *)(UINT_PTR)params32->path,
+        .path_size = params32->path_size,
+        .machine = params32->machine
+    };
+    NTSTATUS status = wineforge_resolve_graphics_runtime_module( &params );
+
+    params32->required_size = params.required_size;
+    return status;
+}
 
 const unixlib_entry_t unix_call_wow64_funcs[] =
 {
@@ -1134,10 +1130,10 @@ const unixlib_entry_t unix_call_wow64_funcs[] =
     wow64_wine_server_handle_to_fd,
     wow64_wine_spawnvp,
     system_time_precise,
-#if defined(__x86_64__)
-    wow64_pe_module_loaded,
-#endif
+    wow64_resolve_graphics_runtime_module,
+    unixcall_arm64ec_provider, /* rejects non-ARM64EC callers */
 };
+C_ASSERT( ARRAY_SIZE(unix_call_wow64_funcs) == unix_funcs_count );
 
 #endif  /* _WIN64 */
 
@@ -1235,12 +1231,8 @@ static NTSTATUS find_builtin_dll( UNICODE_STRING *nt_name, ANSI_STRING *exp_name
     OBJECT_ATTRIBUTES attr;
     NTSTATUS status = STATUS_DLL_NOT_FOUND;
     BOOL found_image = FALSE;
-#if defined(__APPLE__) && defined(__x86_64__)
-    BOOL d3dmetal_runtime_pe = FALSE;
-    BOOL dxmt_runtime_pe = FALSE;
-    BOOL wfdxcompat_runtime_pe = FALSE;
-    BOOL wfdxcompat_backend_pe = FALSE;
-#endif
+    char *graphics_pe = NULL, *graphics_unixlib = NULL;
+    BOOL graphics_runtime_pe = FALSE;
 
     InitializeObjectAttributes( &attr, nt_name, 0, 0, NULL );
 
@@ -1286,84 +1278,37 @@ static NTSTATUS find_builtin_dll( UNICODE_STRING *nt_name, ANSI_STRING *exp_name
 
     TRACE( "looking for %s for file %s\n", debugstr_a(file + pos + 1), debugstr_us(nt_name) );
 
-#if defined(__APPLE__) && defined(__x86_64__)
-    if ((d3dmetal_graphics_backend_enabled() || dxmt_graphics_backend_enabled() ||
-         cef_software_policy_enabled()) &&
-        steam_cef_native_vulkan_loader( nt_name, file + pos + 1 ))
+#if defined(__APPLE__) && defined(__aarch64__)
+    if (!strcmp( file + pos + 1, "libcrossarchitecture.dll" ) && apple_x64_pe[0] && is_arm64ec())
     {
-        TRACE( "Steam frontend using native CEF Vulkan loader for %s\n", debugstr_us(nt_name) );
-        status = STATUS_DLL_NOT_FOUND;
-        goto done;
-    }
-
-    /* WineForge-Internal: load DXCompat before the selected D3DMetal backend. */
-    if (d3dmetal_graphics_backend_enabled() &&
-        is_wfdxcompat_frontend_module_name( file + pos + 1 ))
-    {
-        char *wfdxcompat_pe = resolve_wfdxcompat_frontend_pe_path( file + pos + 1, search_machine );
-
-        if (wfdxcompat_pe)
-        {
-            status = open_builtin_pe_file( wfdxcompat_pe, &attr, module, size_ptr, image_info,
-                                           limit_low, limit_high, load_machine, prefer_native, offset );
-            if (status != STATUS_DLL_NOT_FOUND)
-            {
-                TRACE( "DXCompat frontend PE %s for %s -> %#lx\n",
-                       debugstr_a(wfdxcompat_pe), debugstr_us(nt_name), (long)status );
-                free( wfdxcompat_pe );
-                ptr = file + pos;
-                wfdxcompat_runtime_pe = TRUE;
-                goto done;
-            }
-            free( wfdxcompat_pe );
-        }
-    }
-
-    /* The private alias lets the frontend load the selected backend without recursion. */
-    if (is_wfdxcompat_backend_module_name( file + pos + 1 ))
-    {
-        char *backend_pe = resolve_wfdxcompat_backend_pe_path( file + pos + 1 );
-
-        if (backend_pe)
-        {
-            status = open_builtin_pe_file( backend_pe, &attr, module, size_ptr, image_info,
-                                           limit_low, limit_high, load_machine, prefer_native, offset );
-            if (status != STATUS_DLL_NOT_FOUND)
-            {
-                TRACE( "DXCompat backend alias %s -> %s -> %#lx\n", debugstr_us(nt_name),
-                       debugstr_a(backend_pe), (long)status );
-                free( backend_pe );
-                ptr = file + pos;
-                d3dmetal_runtime_pe = TRUE;
-                wfdxcompat_backend_pe = TRUE;
-                goto done;
-            }
-            free( backend_pe );
-        }
-    }
-
-    /* WineForge-Internal: the selected DXMT runtime must win over Wine's build tree. */
-    if (dxmt_graphics_backend_enabled() && is_dxmt_module_name( file + pos + 1 ))
-    {
-        char *dxmt_pe = resolve_dxmt_pe_path( file + pos + 1, search_machine );
-
-        if (dxmt_pe)
-        {
-            status = open_builtin_pe_file( dxmt_pe, &attr, module, size_ptr, image_info,
-                                           limit_low, limit_high, load_machine, prefer_native, offset );
-            if (status != STATUS_DLL_NOT_FOUND)
-            {
-                TRACE( "DXMT runtime PE %s for %s -> %#lx\n",
-                       debugstr_a(dxmt_pe), debugstr_us(nt_name), (long)status );
-                free( dxmt_pe );
-                ptr = file + pos;
-                dxmt_runtime_pe = TRUE;
-                goto done;
-            }
-            free( dxmt_pe );
-        }
+        status = open_builtin_pe_file( apple_x64_pe, &attr, module, size_ptr, image_info,
+                                       limit_low, limit_high, load_machine, FALSE, offset );
+        if (NT_SUCCESS(status)) set_builtin_unixlib_name( *module, apple_x64_unix );
+        else if (status == STATUS_DLL_NOT_FOUND || status == STATUS_NOT_SUPPORTED)
+            status = STATUS_INVALID_IMAGE_FORMAT;
+        free( file );
+        return status;
     }
 #endif
+
+    /* WineForge-Internal: arm64/dxmt-matched-builtin-loader-v1.
+     * Select the chosen graphics PE modules before Wine's build/install search. */
+    if (wineforge_graphics_module_unavailable( file + pos + 1, search_machine ))
+    {
+        free( file );
+        return STATUS_INVALID_IMAGE_FORMAT;
+    }
+    if ((graphics_pe = wineforge_graphics_pe_path( file + pos + 1, search_machine )))
+    {
+        status = open_builtin_pe_file( graphics_pe, &attr, module, size_ptr, image_info,
+                                       limit_low, limit_high, load_machine, prefer_native, offset );
+        TRACE( "graphics runtime PE %s for %s -> %#lx\n",
+               debugstr_a(graphics_pe), debugstr_us(nt_name), (long)status );
+        if (status == STATUS_DLL_NOT_FOUND) status = STATUS_INVALID_IMAGE_FORMAT;
+        graphics_runtime_pe = NT_SUCCESS(status);
+        ptr = file + pos;
+        goto done;
+    }
 
     if (build_dir)
     {
@@ -1387,30 +1332,6 @@ static NTSTATUS find_builtin_dll( UNICODE_STRING *nt_name, ANSI_STRING *exp_name
                                        search_machine, load_machine, prefer_native );
         if (status != STATUS_DLL_NOT_FOUND) goto done;
     }
-
-#if defined(__APPLE__) && defined(__x86_64__)
-    if (search_machine == IMAGE_FILE_MACHINE_AMD64 &&
-        d3dmetal_graphics_backend_enabled() && is_d3dmetal_module_name( file + pos + 1 ))
-    {
-        char *d3dmetal_pe = resolve_d3dmetal_pe_path( file + pos + 1 );
-
-        if (d3dmetal_pe)
-        {
-            status = open_builtin_pe_file( d3dmetal_pe, &attr, module, size_ptr, image_info,
-                                           limit_low, limit_high, load_machine, prefer_native, offset );
-            if (status != STATUS_DLL_NOT_FOUND)
-            {
-                TRACE( "D3DMetal runtime PE %s for %s -> %#lx\n",
-                       debugstr_a(d3dmetal_pe), debugstr_us(nt_name), (long)status );
-                free( d3dmetal_pe );
-                ptr = file + pos;
-                d3dmetal_runtime_pe = TRUE;
-                goto done;
-            }
-            free( d3dmetal_pe );
-        }
-    }
-#endif
 
     for (i = 0; dll_paths[i]; i++)
     {
@@ -1447,52 +1368,16 @@ static NTSTATUS find_builtin_dll( UNICODE_STRING *nt_name, ANSI_STRING *exp_name
 done:
     if (NT_SUCCESS(status) && ext)
     {
-        char *d3dmetal_unixlib = NULL;
-        char *dxmt_unixlib = NULL;
-        const char *unixlib_path = ptr;
-
         strcpy( ext, ".so" );
-#if defined(__APPLE__) && defined(__x86_64__)
-        if (wfdxcompat_backend_pe)
-            d3dmetal_unixlib = resolve_wfdxcompat_backend_unixlib_path( ptr );
-        else if (!wfdxcompat_runtime_pe && is_d3dmetal_unixlib_name( ptr ))
-            d3dmetal_unixlib = resolve_d3dmetal_unixlib_path( ptr );
-        if (d3dmetal_unixlib) unixlib_path = d3dmetal_unixlib;
-        if (dxmt_runtime_pe)
-            dxmt_unixlib = resolve_dxmt_unixlib_path( ptr );
-        if (dxmt_unixlib) unixlib_path = dxmt_unixlib;
-#endif
-#if defined(__APPLE__) && defined(__x86_64__)
-        if ((!d3dmetal_runtime_pe && !dxmt_runtime_pe && !wfdxcompat_runtime_pe) ||
-            d3dmetal_unixlib || dxmt_unixlib)
-#endif
-            set_builtin_unixlib_name( *module, unixlib_path );
-#if defined(__APPLE__) && defined(__x86_64__)
-        if (!wfdxcompat_runtime_pe && d3dmetal_graphics_backend_enabled() &&
-            is_d3dmetal_unixlib_name( unixlib_path ))
+        if (graphics_runtime_pe)
         {
-            NTSTATUS unix_status;
-
-            if (access( unixlib_path, R_OK ))
-                TRACE( "d3dmetal unixlib %s not present for %s\n", debugstr_a(unixlib_path), debugstr_us(nt_name) );
-            else
-            {
-                unix_status = load_builtin_unixlib_now( *module );
-                TRACE( "d3dmetal immediate unixlib load %s for %s -> %#lx\n",
-                       debugstr_a(unixlib_path), debugstr_us(nt_name), (long)unix_status );
-            }
+            graphics_unixlib = wineforge_graphics_unixlib_path( file + pos + 1 );
+            if (graphics_unixlib) set_builtin_unixlib_name( *module, graphics_unixlib );
         }
-        if (dxmt_unixlib)
-        {
-            NTSTATUS unix_status = load_builtin_unixlib_now( *module );
-
-            TRACE( "DXMT immediate unixlib load %s for %s -> %#lx\n",
-                   debugstr_a(dxmt_unixlib), debugstr_us(nt_name), (long)unix_status );
-        }
-        free( d3dmetal_unixlib );
-        free( dxmt_unixlib );
-#endif
+        else set_builtin_unixlib_name( *module, ptr );
     }
+    free( graphics_unixlib );
+    free( graphics_pe );
     free( file );
     return status;
 }
@@ -1525,6 +1410,11 @@ NTSTATUS load_builtin( struct pe_mapping_info *pe_mapping, USHORT machine,
         TRACE( "%s is a fake Wine dll\n", debugstr_us(&pe_mapping->nt_name) );
         if (loadorder == LO_NATIVE) return STATUS_DLL_NOT_FOUND;
         loadorder = LO_BUILTIN;  /* builtin with no fallback since mapping a fake dll is not useful */
+    }
+    else if (loadorder == LO_DEFAULT && wineforge_dxmt_use_steam_vulkan_loader( &pe_mapping->nt_name ))
+    {
+        TRACE( "keeping Steam native CEF Vulkan loader %s\n", debugstr_us(&pe_mapping->nt_name) );
+        return STATUS_IMAGE_ALREADY_LOADED;
     }
 
     if (current_machine == IMAGE_FILE_MACHINE_ARM64 && search_machine == IMAGE_FILE_MACHINE_AMD64)
@@ -2102,46 +1992,25 @@ static ULONG_PTR get_image_address(void)
     return 0;
 }
 
-#if defined(__APPLE__) && defined(__x86_64__)
-static __thread struct tm d3dmetal_localtime_tls;
+#if defined(__APPLE__) && defined(__aarch64__)
+BOOL wineforge_battlenet_cef_cow;
 
-static struct tm *d3dmetal_tls_localtime( const time_t *timep )
+static BOOL is_battlenet_cef_renderer( const WCHAR *const *argv )
 {
-    return localtime_r( timep, &d3dmetal_localtime_tls );
-}
+    static const WCHAR suffix[] = u"\\program files (x86)\\battle.net\\battle.net.exe";
+    size_t i, length = wcslen( argv[0] );
 
-static void d3dmetal_tls_hook_function( void *to_hook, const void *replace )
-{
-    size_t offset;
-    struct hooked_function
+    if (length < ARRAY_SIZE(suffix) - 1) return FALSE;
+    for (i = 0; i < ARRAY_SIZE(suffix) - 1; ++i)
     {
-        char jmp[8];
-        const void *dst;
-    } *hooked_function = to_hook;
-    ULONG_PTR page = (ULONG_PTR)to_hook;
-
-    page -= page % 4096;
-    mprotect( (void *)page, 0x2000, PROT_EXEC | PROT_READ | PROT_WRITE );
-
-    offset = offsetof( struct hooked_function, dst ) - offsetof( struct hooked_function, jmp ) - 0x6;
-
-    hooked_function->jmp[0] = 0xff;
-    hooked_function->jmp[1] = 0x25;
-    hooked_function->jmp[2] = offset;
-    hooked_function->jmp[3] = 0x00;
-    hooked_function->jmp[4] = 0x00;
-    hooked_function->jmp[5] = 0x00;
-    hooked_function->jmp[6] = 0xcc;
-    hooked_function->jmp[7] = 0xcc;
-    hooked_function->dst = replace;
-}
-
-static void init_d3dmetal_darwin_tls_hooks(void)
-{
-    /* CrossOver-derived behavior.
-     * This is necessary because we poke PEB into pthread TLS at offset 0x60. It is normally in use by
-     * localtime(), which is called a lot by system libraries. Make localtime() go away. */
-    d3dmetal_tls_hook_function( localtime, d3dmetal_tls_localtime );
+        WCHAR c = argv[0][length - (ARRAY_SIZE(suffix) - 1) + i];
+        if (c == '/') c = '\\';
+        if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+        if (c != suffix[i]) return FALSE;
+    }
+    for (i = 1; argv[i]; ++i)
+        if (!ntdll_wcsicmp( argv[i], u"--type=renderer" )) return TRUE;
+    return FALSE;
 }
 #endif
 
@@ -2160,17 +2029,16 @@ static void start_main_thread(void)
     dbg_init();
     *(ULONG_PTR *)&peb->CloudFileFlags = get_image_address();
     set_load_order_app_name( main_wargv[0] );
-#if defined(__APPLE__) && defined(__x86_64__)
-    init_process_graphics_backend( main_wargv[0] );
+#if defined(__APPLE__) && defined(__aarch64__)
+    wineforge_init_wfdx();
+    wineforge_battlenet_cef_cow = main_image_info.Machine == IMAGE_FILE_MACHINE_I386 &&
+                                is_battlenet_cef_renderer( (const WCHAR *const *)main_wargv );
 #endif
     init_thread_stack( data->teb, 0, 0, 0 );
     NtCreateKeyedEvent( &keyed_event, GENERIC_READ | GENERIC_WRITE, NULL, 0 );
     load_ntdll();
     load_wow64_ntdll( main_image_info.Machine );
     load_apiset_dll();
-#if defined(__APPLE__) && defined(__x86_64__)
-    init_d3dmetal_darwin_tls_hooks();
-#endif
     server_init_process_done();
 }
 

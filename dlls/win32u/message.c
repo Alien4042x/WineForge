@@ -2969,6 +2969,33 @@ static BOOL check_queue_bits( UINT wake_mask, UINT changed_mask, UINT signal_bit
     return skip;
 }
 
+/* Hedera: let a composited window handle normal paints itself. If one
+ * window keeps invalidating, service a paint and give other queues a turn.
+ * Never consume a paint behind the back of a filtered or non-removing peek. */
+static __thread unsigned int paint_streak;
+
+static BOOL service_paint_burst( const MSG *msg, HWND hwnd, UINT first, UINT last, UINT flags )
+{
+    static __thread HWND window;
+
+    if (msg->message != WM_PAINT || hwnd || first || last != ~0u ||
+        flags != (PM_REMOVE | (QS_ALLINPUT << 16)))
+    {
+        paint_streak = 0;
+        return FALSE;
+    }
+    if (window != msg->hwnd)
+    {
+        window = msg->hwnd;
+        paint_streak = 0;
+    }
+    if (++paint_streak < 8) return FALSE;
+    paint_streak = 0;
+    if (!(get_window_long( window, GWL_EXSTYLE ) & WS_EX_COMPOSITED)) return FALSE;
+    send_message( msg->hwnd, WM_PAINT, msg->wParam, msg->lParam );
+    return TRUE;
+}
+
 /***********************************************************************
  *           peek_message
  *
@@ -2978,9 +3005,6 @@ static BOOL check_queue_bits( UINT wake_mask, UINT changed_mask, UINT signal_bit
  */
 static int peek_message( MSG *msg, const struct peek_message_filter *filter )
 {
-    /* WineForge-Internal: win32u-composited-paint-fairness-v1. */
-    static __thread HWND repeated_paint_hwnd;
-    static __thread unsigned int repeated_paint_count;
     LRESULT result;
     HWND hwnd = filter->hwnd;
     UINT first = filter->first, last = filter->last, flags = filter->flags;
@@ -3054,6 +3078,7 @@ static int peek_message( MSG *msg, const struct peek_message_filter *filter )
             if (buffer != buffer_init) free( buffer );
             if (res == STATUS_PENDING)
             {
+                paint_streak = 0;
                 if (hwnd == (HWND)-1 && idle_event) NtSetEvent( idle_event, NULL );
                 return 0;
             }
@@ -3199,6 +3224,7 @@ static int peek_message( MSG *msg, const struct peek_message_filter *filter )
                     TRACE("dropping msg %x\n", info.msg.message );
                     continue;  /* ignore it */
                 }
+                paint_streak = 0;
                 *msg = info.msg;
                 thread_info->message_pos   = MAKELONG( info.msg.pt.x, info.msg.pt.y );
                 thread_info->message_time  = info.msg.time;
@@ -3265,35 +3291,10 @@ static int peek_message( MSG *msg, const struct peek_message_filter *filter )
             {
                 if (!(flags & PM_NOYIELD) && idle_event) NtSetEvent( idle_event, NULL );
             }
-            /* WineForge-Internal: win32u-composited-paint-fairness-v1. */
-            if (info.msg.message == WM_PAINT && (flags & PM_REMOVE) &&
-                first == 0 && last == ~0U && (flags & PM_QS_PAINT))
+            if (service_paint_burst( &info.msg, hwnd, first, last, flags ))
             {
-                if (info.msg.hwnd == repeated_paint_hwnd) repeated_paint_count++;
-                else
-                {
-                    repeated_paint_hwnd = info.msg.hwnd;
-                    repeated_paint_count = 1;
-                }
-
-                if (repeated_paint_count >= 8)
-                {
-                    UINT exstyle = get_window_long( info.msg.hwnd, GWL_EXSTYLE );
-
-                    repeated_paint_count = 0;
-                    if (exstyle & WS_EX_COMPOSITED)
-                    {
-                        send_message( info.msg.hwnd, info.msg.message,
-                                      info.msg.wParam, info.msg.lParam );
-                        flags &= ~PM_QS_PAINT;
-                        continue;
-                    }
-                }
-            }
-            else if (info.msg.message != WM_PAINT)
-            {
-                repeated_paint_hwnd = 0;
-                repeated_paint_count = 0;
+                flags &= ~PM_QS_PAINT;
+                continue;
             }
             *msg = info.msg;
             msg->pt = point_phys_to_win_dpi( info.msg.hwnd, info.msg.pt );

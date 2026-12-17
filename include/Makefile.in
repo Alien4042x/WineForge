@@ -1119,6 +1119,7 @@ SOURCES = \
 	wine/asm.h \
 	wine/atsvc.idl \
 	wine/condrv.h \
+	wine/darwin_page_mode.h \
 	wine/dcetypes.idl \
 	wine/debug.h \
 	wine/dplaysp.h \

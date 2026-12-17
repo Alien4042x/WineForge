@@ -1,368 +1,236 @@
-# WineForge
+# Hedera
 
-![WineForge](https://img.shields.io/badge/WineForge-0.6.11-blue)
+![Hedera](https://img.shields.io/badge/Hedera-0.7-blue)
 ![Wine](https://img.shields.io/badge/Wine-12.0--rc2-8a2be2)
 ![Platform](https://img.shields.io/badge/platform-macOS-lightgrey)
 ![License](https://img.shields.io/badge/license-LGPL--2.1--or--later-green)
-![Downloads](https://img.shields.io/github/downloads/Alien4042x/WineForge/total)
+[![Downloads](https://img.shields.io/github/downloads/Alien4042x/WineForge/total)](https://github.com/Alien4042x/WineForge/releases "Total downloads across all WineForge releases")
 
-WineForge is a macOS-focused Wine 12.0-rc2 source tree focused on improving Windows game compatibility through D3DMetal, Rosetta, and launcher compatibility.
+Hedera runs Windows games on Apple Silicon Macs. With **Hedera Launcher**, you can keep your games in one library, manage Wine bottles and choose a graphics backend for each game.
 
-It is built around one idea: keep the Wine side understandable while making the Apple Game Porting Toolkit / D3DMetal runtime path easier to test for Windows games on macOS.
+This repository contains **Hedera Wine**, the ARM64 engine behind the launcher. It’s based on **Wine 12.0-rc2** and can also run Windows applications directly from [Terminal](#running-a-local-build).
 
-<img width="1723" height="1042" alt="WineForge" src="https://github.com/user-attachments/assets/7efcc7b6-c846-4b0d-a209-d75f8426dd3f" />
+A 32-bit launcher can use DXMT while a 64-bit game uses D3DMetal or Mullion in the same bottle. You can switch backends without replacing DLLs in `System32` or `SysWOW64`.
 
-This repository is not upstream Wine, not CrossOver, and not a complete runtime bundle. It is a prepared Wine source tree with a focused patch set.
-
-Source identity:
-
-```text
-wine-12.0-rc2 (WineForge 0.6.11)
-```
+[Downloads](https://github.com/Alien4042x/WineForge/releases) · [Graphics backends](#graphics-backends) · [Supported launchers](#supported-launchers) · [Build notes](#build-notes) · [Contributing](#contributing)
 
 ## Hedera Project
 
-[Box64 for Wine on macOS](https://github.com/Alien4042x/box64) is our experimental
-port of Box64 for native ARM64 Wine on Apple Silicon. Box64EC runs x86-64 Windows
-code through ARM64EC, and WowBox64 runs 32-bit x86 code through WoW64. The
-[build guide](https://github.com/Alien4042x/box64#build) covers both providers.
+Wine runs natively on Apple Silicon. The CPU translator depends on the Windows executable. You can choose the graphics backend independently.
+
+| Windows code | How it runs |
+| --- | --- |
+| ARM64 | Directly on Apple Silicon |
+| x64 | Box64EC through ARM64EC by default in a new bottle, or Apple CrossArchitecture with a compatible Apple Game Porting Toolkit installation |
+| 32-bit x86 | WowBox64 through WoW64 |
+
+[Box64 for Wine on macOS](https://github.com/Alien4042x/box64) provides both Box64EC and WowBox64. The [build guide](https://github.com/Alien4042x/box64#build) covers both providers.
 
 ## Native macOS fullscreen
 
-WineForge's native fullscreen integration requires **macOS 27 Golden Gate or
-later** and a build made with the **macOS 27 SDK or later**. It manages eligible
-borderless fullscreen windows, Dock and menu-bar visibility, screen-corner
-interactions and existing cursor confinement.
+Native fullscreen requires **macOS 27 or later** and a build made with the **macOS 27 SDK or later**. Earlier versions use Wine’s standard fullscreen handling.
 
-On earlier macOS versions, or when built with an older SDK, Wine keeps its
-existing fullscreen handling. These requirements apply to this native
-fullscreen feature.
-
-See [Fullscreen support](docs/FULLSCREEN.md) for behavior and validation limits.
-
-## Credits
-
-WineForge is based on Wine.
-
-The macOS, winemac, Rosetta, and D3DMetal work in this tree builds upon publicly available work from the Wine project, CodeWeavers, CrossOver, and the Apple Game Porting Toolkit ecosystem. WineForge keeps that provenance visible where practical and does not claim those parts as original WineForge code.
-
-Thank you to the Wine project, CodeWeavers, CrossOver developers, and everyone involved in the Apple Game Porting Toolkit ecosystem.
-
-## Patch Provenance
-
-WineForge keeps provenance visible in the source where practical. The current tree contains references to the following CrossOver / CodeWeavers patch IDs:
-
-- `18947`
-- `20186`
-- `20760`
-- `22131`
-- `22434`
-- `22435`
-- `23015`
-- `23427`
-- `24945`
-- `25719`
-- `26456`
-- `26470`
-
-These references are kept intentionally so the origin of the low-level compatibility work remains visible. WineForge-local changes are marked in source and local patch files where practical.
+[Fullscreen support](docs/FULLSCREEN.md) · [TrueVsync](docs/TRUEVSYNC.md)
 
 ## Native Steam Play
 
-WineForge includes opt-in Wine-side support for games launched by the native macOS Steam client.
+**Experimental on Apple Silicon.** For the Windows Steam client running inside a Wine bottle, see [Steam](#steam).
 
-The native Steam integration adapts components from [NotProton](https://github.com/NotProtonNot/NotProton), using v1.1.0 at commit [05a27874798f](https://github.com/NotProtonNot/NotProton/commit/05a27874798ffbffb8e64a37595bde6f16d5320a). Original source notices and per-component licenses are retained.
+The [optional bridge](docs/NATIVE_STEAM.md) lets Windows applications communicate with the native macOS Steam client. It adapts components from [NotProton v1.1.0](https://github.com/NotProtonNot/NotProton/commit/05a27874798ffbffb8e64a37595bde6f16d5320a) and Valve’s `lsteamclient`.
 
-- `ntdll` forwards selected native Steam client exports only when `WINEFORGE_STEAM_BRIDGE=1` is present.
+- `ntdll` forwards selected Steam client exports when the host enables the bridge.
 - `lsteamclient` connects Windows Steam interfaces to the native client.
-- The Windows `steam.exe` helper starts the game through the private WineForge bridge paths and forwards its exit code.
-
-The native Steam hook, Metal overlay shim and client profiles are maintained separately in [WineForge-Steam](https://github.com/Alien4042x/WineForge-Steam). A compatible host application owns installation, per-game settings and environments. Building Wine alone does not install the native connection.
-
-The accepted reference uses Wine 11.20 with x86_64 and 32-bit WoW64. Both API architectures and their actual mapped libraries passed a connected control on 2026-10-17. Game rendering, overlay behavior and anti-cheat compatibility are separate validation gates.
-
-See [the Wine-side integration contract](docs/NATIVE_STEAM.md) for build targets, runtime layout and source provenance.
+- The Windows `steam.exe` helper starts the game and forwards its exit code.
 
 ### Native Steam setup
-1. Fully quit Steam.
-2. Open WineForge settings, enable **Steam Play**, and click **Install connection**. Confirm the installation prompt.
-3. If macOS blocks the modification of Steam, open **System Settings → Privacy & Security → App Management** and allow WineForge to modify other apps. Then retry the installation.
-4. Once the connection is installed, open Steam normally and launch your Windows games.
 
-If installation fails, please report it in the [GitHub issues](https://github.com/Alien4042x/WineForge/issues). Include the full error message or a screenshot, your macOS version and Mac model.
+The host application manages installation and per-game profiles. The native hook, Metal overlay and client profiles live in [WineForge-Steam](https://github.com/Alien4042x/WineForge-Steam). Building Wine alone leaves the macOS Steam client unchanged.
 
-<img width="613" height="326" alt="notproton" src="https://github.com/user-attachments/assets/a4cad1c8-384f-484b-a20a-ecac35bfab92" />
+In an earlier ARM64 build with the bridge, x64 and x86 tests connected to macOS Steam and received the expected AppID. Launching a game from the native Steam library and opening the native overlay still need verification on ARM.
 
 ### Steam Game Recording
 
-**We recommend disabling Steam Game Recording when playing through Wine.**
-Open **Steam → Settings → Game Recording** and select **Off / Don't record**.
-Recording in the background can reduce FPS during gameplay.
-
-This recommendation applies both to games launched through WineForge's native
-Steam Play integration and to the Windows Steam client running inside Wine.
-See [Steam's Game Recording FAQ](https://help.steampowered.com/en/faqs/view/23B7-49AD-4A28-9590)
-for the recording settings and performance considerations.
+If you notice frame rate drops while recording in the background, open **Steam → Settings → Game Recording**, select **Off / Don’t record** and compare the same scene. See [Steam’s Game Recording FAQ](https://help.steampowered.com/en/faqs/view/23B7-49AD-4A28-9590).
 
 ## Build Notes
 
-This repository is the patched Wine source tree. It does not include a complete packaged runtime, bottle manager, or release installer.
+This repository contains the patched Wine sources. Hedera Launcher is built and packaged separately.
 
-A local macOS build currently expects:
+The ARM64 build uses Xcode Command Line Tools, ARM Homebrew under `/opt/homebrew`, Bison, Flex, pkg-config and [LLVM-MinGW](https://github.com/mstorsjo/llvm-mingw/releases) with i386, x86_64, aarch64 and arm64ec targets.
 
-- Xcode Command Line Tools.
-- Intel Homebrew under `/usr/local`.
-- Homebrew `bison`.
-- Homebrew `pkg-config`.
-- `llvm-mingw` from https://github.com/mstorsjo/llvm-mingw/releases.
-- A separate Apple Game Porting Toolkit / D3DMetal runtime source from https://developer.apple.com/games/game-porting-toolkit/.
+<details>
+<summary>Build Wine from the source directory on macOS</summary>
 
-The tested local configure shape is:
+Run these commands from the root of the source tree. Adjust the toolchain paths for your installation. This example uses a macOS 26.4 deployment target.
 
 ```sh
-arch -x86_64 "$SOURCE/configure" \
-  --build=x86_64-apple-darwin \
-  --enable-archs=i386,x86_64 \
-  --prefix="$INSTALL" \
-  --disable-tests \
-  --disable-winedbg \
-  --disable-winemenubuilder \
-  --without-alsa \
-  --without-capi \
-  --with-coreaudio \
-  --with-cups \
-  --without-dbus \
-  --with-ffmpeg \
-  --without-fontconfig \
-  --with-freetype \
-  --with-gettext \
-  --without-gettextpo \
-  --without-gphoto \
-  --with-gnutls \
-  --without-gssapi \
-  --with-gstreamer \
-  --without-inotify \
-  --without-krb5 \
-  --with-mingw \
-  --without-netapi \
-  --with-opencl \
-  --without-opengl \
-  --without-oss \
-  --with-pcap \
-  --without-pcsclite \
-  --with-pthread \
-  --without-pulse \
-  --without-sane \
-  --with-sdl \
-  --without-udev \
-  --without-usb \
-  --without-v4l2 \
-  --without-vulkan \
-  --without-wayland \
-  --without-x
+set -eu
+src="$PWD"
+build="$(mktemp -d)"
+cd "$build"
+export PATH="$HOME/llvm-mingw/bin:/opt/homebrew/opt/bison/bin:/opt/homebrew/opt/flex/bin:/opt/homebrew/bin:$PATH"
+export MACOSX_DEPLOYMENT_TARGET=26.4
+export PKG_CONFIG=/opt/homebrew/bin/pkg-config
+export CC=/usr/bin/clang CXX=/usr/bin/clang++
+export OBJC=/usr/bin/clang OBJCXX=/usr/bin/clang++
+export CFLAGS="-arch arm64 -O2 -ffixed-x24 -D__WINE_DARWIN_CUSTOM_X18 -mmacosx-version-min=$MACOSX_DEPLOYMENT_TARGET"
+export CXXFLAGS="$CFLAGS" OBJCFLAGS="$CFLAGS" OBJCXXFLAGS="$CFLAGS"
+export LDFLAGS="-arch arm64 -mmacosx-version-min=$MACOSX_DEPLOYMENT_TARGET -L/opt/homebrew/lib -Wl,-rpath,/opt/homebrew/lib"
+export CROSSCFLAGS=-O2 CROSSCXXFLAGS=-O2
+
+for arch in i386 x86_64 aarch64 arm64ec; do
+  target="$arch"
+  if [ "$arch" = i386 ]; then target=i686; fi
+  export "${arch}_CC=${target}-w64-mingw32-clang"
+  export "${arch}_CXX=${target}-w64-mingw32-clang++"
+done
+
+"$src/configure" --prefix="$build/runtime" --build=aarch64-apple-darwin \
+  --enable-archs=i386,x86_64,aarch64,arm64ec --enable-arm-early-reserve \
+  --with-mingw --disable-winemenubuilder --disable-tests \
+  --without-x --without-wayland --without-opengl \
+  --without-alsa --without-capi --with-coreaudio --with-cups \
+  --without-dbus --with-ffmpeg --without-fontconfig --with-freetype \
+  --with-gettext --without-gettextpo --without-gphoto --with-gnutls \
+  --without-gssapi --without-inotify --without-krb5 \
+  --without-netapi --with-opencl --without-oss --with-pcap \
+  --without-pcsclite --with-pthread --without-pulse --without-sane \
+  --with-sdl --without-udev --without-usb --without-v4l2
+make -j"$(sysctl -n hw.ncpu)" CODESIGN_IDENTITY=-
 ```
 
-Then build Wine normally:
+This compiles Wine with ad hoc signing. Running the ARM64 loader on macOS requires the appropriate signature and provisioning profile. Runtime assembly also installs the CPU translators and graphics packages.
 
-```sh
-make -j8
-make install
-```
-
-The exact prefix, dependency paths, and runtime sync are intentionally left to the local builder or packaging layer.
+</details>
 
 ## Runtime Notes
 
-WineForge expects the D3DMetal runtime to be available from a local runtime directory. The active source patches route D3DMetal DLL and Unix library lookup through that local layout instead of relying on a system-wide install.
+**Source identity**
 
-Wine's Mono and Gecko handling remains upstream Wine behavior. This source tree does not bundle Mono or Gecko unpacked directories.
+```text
+wine-12.0-rc2 (Hedera 0.7)
+```
+
+Wine uses the x64 translator registered in the bottle unless you set `WINE_X64_TRANSLATOR` to `box64ec` or `apple`. For Apple CrossArchitecture, point `CROSSARCH_RUNTIME_DIR` at the absolute path to the toolkit’s `redist/lib` directory. Choosing D3DMetal alone leaves the CPU translator unchanged.
+
+`BOX64_*` settings and `.box64rc` profiles apply to Box64EC and WowBox64. Apple CrossArchitecture ignores them. A 32-bit process still uses WowBox64 when you select Apple for x64.
 
 ## Graphics Backends
 
-D3DMetal remains the primary D3D11 and D3D12 backend. WineForge also supports process-selectable [DXMT](https://github.com/3Shain/dxmt) for D3D10 and D3D11 applications and games. DXMT does not provide D3D12 support.
+Choose a backend for each bottle or game in Hedera Launcher, or set `GRAPHICS_BACKEND` before starting a process from Terminal.
 
-DXMT runtime binaries are maintained separately and are not bundled in this
-source repository.
+| Backend | Direct3D 10 and 11 | Direct3D 12 | Terminal setting |
+| --- | --- | --- | --- |
+| [DXMT](https://github.com/3Shain/dxmt) | x86 and x64 | — | `dxmt` |
+| Mullion | x86 and x64 | x64 | `mullion` |
+| D3DMetal | D3D11 on x64 | x64 | `d3dmetal` |
 
-### WineForge DXCompat
+For 32-bit Direct3D applications, use DXMT or Mullion.
 
-WineForge DXCompat (`WFDXCompat`) is an optional external compatibility
-frontend placed in front of the process-selected D3DMetal backend. It fills
-focused DirectX interfaces and resource behavior that D3DMetal does not yet
-provide, while forwarding supported graphics behavior to the selected
-backend.
+The [graphics loader](dlls/ntdll/unix/graphics_runtime.c) loads each backend’s Windows DLLs and matching Unix libraries from the same package. [Hedera Metal](dlls/winemac.drv/hedera_metal.c) connects Metal to [Wine’s window surfaces](dlls/winemac.drv/hedera_host.c) inside `winemac.so`.
 
-The D3D12 frontend extends the backend with missing video-resource, plane-copy,
-barrier, and resource-lifetime behavior. A separate D3D11 companion supplies
-the context-state, GDI-surface, and D3D10 bridge behavior required by the
-validated Rockstar launcher path. WFDXCompat activates only when D3DMetal is
-the selected process backend. Processes without the matching external module
-keep their existing graphics path.
+### WFDXCompat
 
-The external runtime is not bundled in this source repository. Its current
-layout is:
+[WFDXCompat](https://github.com/Alien4042x/WFDXCompat) adds Direct3D compatibility helpers for selected D3DMetal processes. Wine uses the launcher helper for Rockstar Games Launcher, Social Club and specific Epic self-update operations. Games use D3DMetal’s D3D12 implementation directly unless you enable the optional D3D12 helper with `WFDXCOMPAT_D3D12=1`.
+
+The assembled ARM runtime uses this layout.
 
 ```text
-lib/wfdxcompat/
-  x86_64-windows/
-    d3d12.dll
-    d3d12core.dll
-    wfdxbackend-d3d12.dll
-    wfdx-launchers-v1.dll
+lib/wfdxcompat/aarch64-windows/
+  wfdx-launchers-v1.dll
+  wfdx-d3d12.dll
 ```
-
-WineForge reads an explicit `WFDXCOMPAT_RUNTIME_DIR`, or derives the sibling
-`lib/wfdxcompat` directory from `D3DMETAL_RUNTIME_DIR`. If the frontend is
-absent, WineForge retains the normal D3DMetal D3D12 path.
 
 ## Running a Local Build
 
-The examples below assume that the Wine build and the external graphics runtimes have already been installed. The packaging layer must make the matching PE DLL and Unix library directories available through `WINEDLLPATH`, `DYLD_LIBRARY_PATH`, or equivalent launcher setup.
-
-Set the common paths first:
+Run these examples from an assembled Hedera Wine runtime containing `bin/wine`. Replace the example paths with your own. Each command starts a new process in the same bottle.
 
 ```sh
-export WINE=/path/to/wineforge/bin/wine
-export WINEPREFIX=/path/to/prefix
-export D3DMETAL_RUNTIME_DIR=/path/to/lib/d3dmetal
-export DXMT_RUNTIME_DIR=/path/to/lib/dxmt
-export WFDXCOMPAT_RUNTIME_DIR=/path/to/lib/wfdxcompat
+export WINEPREFIX="$HOME/.wine-hedera-test"
+
+# DXMT with Box64EC for x64 and WowBox64 for x86
+GRAPHICS_BACKEND=dxmt WINE_X64_TRANSLATOR=box64ec \
+  ./bin/wine "/path/to/Launcher.exe"
+
+# Mullion with the bottle’s configured x64 translator
+GRAPHICS_BACKEND=mullion ./bin/wine "/path/to/Game.exe"
+
+# D3DMetal and Apple CrossArchitecture for an x64 game
+GPTK="/path/to/redist/lib"
+GRAPHICS_BACKEND=d3dmetal D3DMETAL_RUNTIME_DIR="$GPTK" \
+  WINE_X64_TRANSLATOR=apple CROSSARCH_RUNTIME_DIR="$GPTK" \
+  ./bin/wine "/path/to/Game.exe"
 ```
 
-Run with D3DMetal using the AMD / FidelityFX identity:
-
-```sh
-env GRAPHICS_BACKEND=d3dmetal \
-    D3DMETAL_UPSCALER_PROFILE=amd \
-    D3DM_VENDOR_ID=4098 \
-    D3DM_DEVICE_ID=29631 \
-    D3DM_DEVICE_DESCRIPTION="AMD Radeon RX 6800 XT" \
-    WINEDLLOVERRIDES='atidxx64,amdxc64,amd_fidelityfx_upscaler_dx12,amd_fidelityfx_framegeneration_dx12=n,b;dxgi,d3d10,d3d10core,d3d11,d3d12=n,b' \
-    "$WINE" /path/to/application.exe
-```
-
-Run with D3DMetal using the NVIDIA / MetalFX identity:
-
-```sh
-env GRAPHICS_BACKEND=d3dmetal \
-    D3DMETAL_UPSCALER_PROFILE=nvidia \
-    D3DM_VENDOR_ID=4318 \
-    D3DM_DEVICE_ID=10370 \
-    D3DM_DEVICE_DESCRIPTION="NVIDIA GeForce RTX 4080" \
-    D3DM_ENABLE_METALFX=1 \
-    WINEDLLOVERRIDES='dxgi,d3d10,d3d10core,d3d11,d3d12=n,b;nvapi,nvapi64,nvngx=b' \
-    "$WINE" /path/to/application.exe
-```
-
-The NVIDIA example also requires the matching NVAPI/NVNGX PE files and registry setup supplied by the selected D3DMetal runtime package.
-
-Run a D3D10 or D3D11 application entirely through DXMT:
-
-```sh
-env GRAPHICS_BACKEND=dxmt \
-    WINEDLLOVERRIDES='dxgi,d3d10,d3d10core,d3d11,d3d12,winemetal=b' \
-    "$WINE" /path/to/application.exe
-```
-
-Enable DXMT's NVIDIA extension path when a game requires it:
-
-```sh
-env GRAPHICS_BACKEND=dxmt \
-    DXMT_ENABLE_NVEXT=1 \
-    WINEDLLOVERRIDES='dxgi,d3d10,d3d10core,d3d11,d3d12,winemetal=b' \
-    "$WINE" /path/to/game.exe
-```
-
-When the WFDXCompat launcher companion is available, WineForge routes only its
-built-in exact-path Rockstar launcher processes through D3DMetal with the
-companion enabled. The launched game continues to use the global
-`GRAPHICS_BACKEND`. No application list or registry value is required.
+A game started by a running store client normally inherits its environment. Use a game profile for a different backend. Fully quit and reopen the client when changing its own settings.
 
 ## Supported Launchers
 
-Launcher compatibility is tested as part of the WineForge game-focused runtime path.
+These are the steps verified on Apple Silicon. Game compatibility and anti-cheat requirements vary by title.
 
 ### Steam
 
-Steam is supported for storefront, library, download, and game launch workflows. The source includes scoped D3DMetal overlay compatibility for the verified DXGI module load orders.
+Windows Steam launched **Kingdom Come: Deliverance II** with Apple CrossArchitecture. **Shift+Tab** opened and closed the overlay on D3DMetal and Mullion. On D3DMetal it worked with VSync on and off, with occasional stutter in the main menu while the overlay was open. The DXMT overlay still needs a D3D11 game test.
 
 ### Epic Games Launcher
 
-Classic Epic uses Unreal and CEF. Store browsing, downloads, installation
-and game launches have been tested. The Friends panel can turn black or
-stop responding. Restart the launcher if this happens. EOS overlay
-rendering remains unresolved.
+Classic updated to 20.3.12. Keep `mscoree` enabled for Epic Online Services. Its installer completed with Wine Mono 11.3.0 ARM64.
 
-Epic Games Launcher Preview and its migration helper use WebView2.
-Tests with Preview 0.134.0 covered the library, social panel, window
-controls and all eight resize directions. Resizing can briefly disrupt
-the image. Among Us reached its main menu through the Epic launch URI.
-Downloads and migration from a live classic installation remain unverified
-on Preview.
+Preview 0.135.0 completed migration and displayed its interface with x64 WebView2. The ARM64 WebView2 build of the same version failed during startup. Sign-in and gameplay in Preview remain unverified.
 
 ### EA App
 
-EA App is supported for installation, sign-in, library, download, and game launch workflows.
+The EA app installed and displayed a responsive sign-in form with D3DMetal. The form still worked after switching to another macOS application and back.
 
 ### Rockstar Games Launcher
 
-Rockstar Games Launcher and Social Club are supported for installation, updates, sign-in, service startup, and game launch workflows. The standalone launcher and the Epic Games Launcher to Rockstar Games Launcher path have been validated with Red Dead Redemption 2.
-
-Selected Rockstar launcher processes use the
-[WFDXCompat](https://github.com/Alien4042x/WFDXCompat) D3D11 companion with
-D3DMetal, while the launched game keeps the configured global graphics backend.
+Rockstar Games Launcher updated itself, restarted and opened the Social Club sign-in screen with D3DMetal and WFDXCompat.
 
 ### Battle.net
 
-Battle.net is supported for installation, sign-in, library, download, and game launch workflows. Diablo II: Resurrected and Diablo IV have been validated.
+Sign-in and library access worked with WowBox64 and DXMT after a full restart with `--js-flags=--jitless`. That flag was specific to the test.
 
 ### Ubisoft Connect
 
-Ubisoft Connect is supported for installation, sign-in, library, download, and game launch workflows.
+Ubisoft Connect updated to build 13459. If the sign-in window stays hidden after the update, fully quit the client and reopen it. Sign-in and library access worked after that restart with WowBox64 and DXMT.
 
 ## USync 6
 
-[USync 6](https://github.com/Alien4042x/USync) is WineForge's opt-in userspace synchronization backend for macOS,
-succeeding WFUSync. It keeps supported synchronization state in shared memory
-and uses atomic operations for fast acquisition.
+[USync 6](https://github.com/Alien4042x/USync) is Hedera’s opt-in userspace synchronization backend for macOS. It keeps supported synchronization state in shared memory and uses atomic operations for fast acquisition.
 
-- Fast paths for Events, Semaphores and Mutexes, including WaitAny and atomic
-  WaitAll for supported combinations.
-- Fewer unnecessary wake calls on uncontended operations, with native macOS
-  wait/wake primitives for blocked threads.
-- Improved PulseEvent handling, safe object and thread slot reuse, and
-  protection against APC interruption races.
+- Fast paths for events, semaphores and mutexes, including WaitAny and atomic WaitAll for supported combinations.
+- Fewer unnecessary wake calls on uncontended operations, with native macOS wait and wake primitives for blocked threads.
 - Wine server handling for unsupported waits and operations that require it.
 
-Enable it when launching an application:
+Enable USync before starting the bottle.
 
 ```sh
-WINEUSYNC=1 wine /path/to/application.exe
+WINEUSYNC=1 ./bin/wine "/path/to/application.exe"
 ```
 
-Disable it by unsetting `WINEUSYNC` or setting it to `0`. When migrating from
-WFUSync, replace `WINEWFUSYNC` with `WINEUSYNC`. The old variable no longer
-enables this backend.
-
-USync works independently of graphics selection with both D3DMetal and DXMT,
-including games launched through the native Steam bridge. It does not change
-the graphics backend selected for a process.
+To disable it, unset `WINEUSYNC` or set it to `0` before the next Wine server start. USync handles thread waits independently of the graphics backend.
 
 ## Contributing
 
 Contributions are welcome. Please read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request.
 
-WineForge prioritizes upstream compatibility, stability, and small, focused changes. Contributions should explain the underlying problem, follow documented Windows API behavior, and include validation appropriate to their scope and regression risk.
+Hedera prioritizes upstream compatibility, stability and small, focused changes. Contributions should explain the underlying problem, follow documented Windows API behavior and include tests appropriate to the change.
+
+For bug reports, include the Wine revision, macOS version, Mac model, executable architecture, CPU translator, graphics backend and steps to reproduce the issue. Remove account data and private paths from logs.
+
+## Credits
+
+Thank you to the [Wine authors](AUTHORS) and the developers of Box64, DXMT, Mullion and the Apple Game Porting Toolkit.
 
 ## License
 
-WineForge is based on Wine and keeps Wine's license files in this repository.
+Hedera Wine retains Wine’s GNU Lesser General Public License, version 2.1 or later. See [LICENSE](LICENSE), [COPYING.LIB](COPYING.LIB) and [third-party notices](NOTICES.md).
 
-Wine is free software under the GNU Lesser General Public License. See `LICENSE` and `LICENSE.OLD`.
+The Apple Game Porting Toolkit is supplied separately from these sources. The non-commercial Hedera Launcher beta includes D3DMetal with Apple’s original license and acknowledgements. For GPTK 4.0 beta 4, see sections 2A and 2C of the accompanying `License.rtf` for the terms covering development, testing, evaluation and non-commercial redistribution.
 
 ## Upstream
 
-- Wine: https://www.winehq.org/
-- Wine source: https://gitlab.winehq.org/wine/wine
-- Apple Game Porting Toolkit: https://developer.apple.com/games/game-porting-toolkit/
-- llvm-mingw: https://github.com/mstorsjo/llvm-mingw/releases
+- [Wine](https://www.winehq.org/)
+- [Wine source](https://gitlab.winehq.org/wine/wine)
+- [Apple Game Porting Toolkit](https://developer.apple.com/games/game-porting-toolkit/)
+- [LLVM-MinGW](https://github.com/mstorsjo/llvm-mingw/releases)

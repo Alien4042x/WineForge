@@ -1126,6 +1126,7 @@ NTSTATUS WINAPI wow64_NtSuspendProcess( UINT *args )
 }
 
 
+/* wow64-local-context-suspend. */
 /**********************************************************************
  *           wow64_NtSuspendThread
  */
@@ -1133,8 +1134,36 @@ NTSTATUS WINAPI wow64_NtSuspendThread( UINT *args )
 {
     HANDLE handle = get_handle( &args );
     ULONG *count = get_ptr( &args );
+    const ACCESS_MASK provider_access = THREAD_SUSPEND_RESUME | THREAD_QUERY_INFORMATION |
+                                        THREAD_GET_CONTEXT;
+    OBJECT_BASIC_INFORMATION access;
+    THREAD_BASIC_INFORMATION info;
+    HANDLE thread, provider_thread;
+    NTSTATUS status;
 
-    return NtSuspendThread( handle, count );
+    if (!pBTCpuSuspendLocalThread ||
+        NtDuplicateObject( GetCurrentProcess(), handle, GetCurrentProcess(), &thread, 0, 0, DUPLICATE_SAME_ACCESS ))
+        return NtSuspendThread( handle, count );
+
+    /* Keep the identity and caller's suspend permission across the ownership check.
+     * The provider's extra context rights must also pass the server access check. */
+    if (!NtQueryObject( thread, ObjectBasicInformation, &access, sizeof(access), NULL ) &&
+        (access.GrantedAccess & THREAD_SUSPEND_RESUME) &&
+        !NtDuplicateObject( GetCurrentProcess(), thread, GetCurrentProcess(), &provider_thread, provider_access, 0, 0 ))
+    {
+        if (!NtQueryInformationThread( provider_thread, ThreadBasicInformation, &info, sizeof(info), NULL ) &&
+            info.ClientId.UniqueProcess == NtCurrentTeb()->ClientId.UniqueProcess)
+        {
+            TRACE( "suspending local WoW64 thread %p through CPU provider\n", info.ClientId.UniqueThread );
+            status = pBTCpuSuspendLocalThread( provider_thread, count );
+        }
+        else status = NtSuspendThread( thread, count );
+        NtClose( provider_thread );
+    }
+    else status = NtSuspendThread( thread, count );
+
+    NtClose( thread );
+    return status;
 }
 
 

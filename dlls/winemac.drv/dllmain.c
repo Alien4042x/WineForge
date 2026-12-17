@@ -24,8 +24,10 @@
 #include "winbase.h"
 #include "ntgdi.h"
 #include "macdrv_res.h"
-#include "shellapi.h"
 #include "winreg.h"
+#define HM_OPS_ONLY
+#include "hedera_port.h"
+#include "shellapi.h"
 #include "unixlib.h"
 #include "wine/debug.h"
 
@@ -369,67 +371,49 @@ cleanup:
     return NtCallbackReturn(entries, count * sizeof(entries[0]), 0);
 }
 
-static NTSTATUS WINAPI macdrv_regcreateopenkeyexa(void *arg, ULONG size)
-{
-    struct regcreateopenkeyexa_params *params = arg;
-    LONG result;
 
-    if (params->create)
+/* WineForge-Internal: hedera-metal-v1.
+ * Keep ANSI conversions, registry handles and DPI decisions on the PE side. */
+static NTSTATUS WINAPI hedera_request(void *buffer, ULONG bytes)
+{
+    const struct hedera_msg *msg = buffer;
+    const UINT64 *a = msg->arg;
+    UINT64 result = 0;
+    HWND hwnd;
+    HKEY root;
+
+    if (bytes != sizeof(*msg)) return STATUS_INFO_LENGTH_MISMATCH;
+    hwnd = param_ptr(a[0]);
+    root = param_ptr(a[0]);
+    switch (msg->op)
     {
-        result = RegCreateKeyExA(UlongToHandle(params->hkey),
-                                 param_ptr(params->name),
-                                 params->reserved,
-                                 param_ptr(params->class),
-                                 params->options,
-                                 params->access,
-                                 param_ptr(params->security),
-                                 param_ptr(params->retkey),
-                                 param_ptr(params->disposition));
+    case HM_READ:
+        result = RegQueryValueExA(root, param_ptr(a[1]), param_ptr(a[2]), param_ptr(a[3]),
+                                  param_ptr(a[4]), param_ptr(a[5]));
+        break;
+    case HM_WRITE:
+        result = RegSetValueExA(root, param_ptr(a[1]), a[2], a[3], param_ptr(a[4]), a[5]);
+        break;
+    case HM_CREATE:
+        result = RegCreateKeyExA(root, param_ptr(a[1]), a[2], param_ptr(a[3]), a[4], a[5],
+                                 param_ptr(a[6]), param_ptr(a[7]), param_ptr(a[8]));
+        break;
+    case HM_FIND:
+        result = RegOpenKeyExA(root, param_ptr(a[1]), a[2], a[3], param_ptr(a[4]));
+        break;
+    case HM_CLOSE: result = RegCloseKey(root); break;
+    case HM_SCREEN: result = GetMonitorInfoA(param_ptr(a[0]), param_ptr(a[1])); break;
+    case HM_BOUNDS: result = AdjustWindowRectEx(param_ptr(a[0]), a[1], a[2], a[3]); break;
+    case HM_ATTRIBUTE: result = GetWindowLongPtrW(hwnd, a[1]); break;
+    case HM_FRAME: result = GetWindowRect(hwnd, param_ptr(a[1])); break;
+    case HM_MOVE: result = MoveWindow(hwnd, a[1], a[2], a[3], a[4], a[5]); break;
+    case HM_ORDER: result = SetWindowPos(hwnd, param_ptr(a[1]), a[2], a[3], a[4], a[5], a[6]); break;
+    case HM_METRIC: result = GetSystemMetrics(a[0]); break;
+    case HM_CHANGE: result = SetWindowLongPtrW(hwnd, a[1], a[2]); break;
+    default: return STATUS_INVALID_PARAMETER;
     }
-    else
-    {
-        result = RegOpenKeyExA(UlongToHandle(params->hkey),
-                               param_ptr(params->name),
-                               params->options,
-                               params->access,
-                               param_ptr(params->retkey));
-    }
-    *(LONG *)param_ptr(params->result) = result;
-    return 0;
+    return NtCallbackReturn(&result, sizeof(result), 0);
 }
-
-static NTSTATUS WINAPI macdrv_regqueryvalueexa(void *arg, ULONG size)
-{
-    struct regqueryvalueexa_params *params = arg;
-    LONG result;
-
-    result = RegQueryValueExA(UlongToHandle(params->hkey),
-                              param_ptr(params->name),
-                              param_ptr(params->reserved),
-                              param_ptr(params->type),
-                              param_ptr(params->data),
-                              param_ptr(params->count));
-
-    *(LONG *)param_ptr(params->result) = result;
-    return 0;
-}
-
-static NTSTATUS WINAPI macdrv_regsetvalueexa(void *arg, ULONG size)
-{
-    struct regsetvalueexa_params *params = arg;
-    LONG result;
-
-    result = RegSetValueExA(UlongToHandle(params->hkey),
-                            param_ptr(params->name),
-                            params->reserved,
-                            params->type,
-                            param_ptr(params->data),
-                            params->count);
-
-    *(LONG *)param_ptr(params->result) = result;
-    return 0;
-}
-
 
 static BOOL process_attach(void)
 {
@@ -459,11 +443,9 @@ static BOOL process_attach(void)
     for (str = strings; str->id; str++)
         str->len = LoadStringW(macdrv_module, str->id, (WCHAR *)&str->str, 0);
     params.strings = strings;
+    params.hedera_callback = (UINT_PTR)hedera_request;
     params.app_icon_callback = (UINT_PTR)macdrv_app_icon;
     params.app_quit_request_callback = (UINT_PTR)macdrv_app_quit_request;
-    params.regcreateopenkeyexa_callback = (UINT_PTR)macdrv_regcreateopenkeyexa;
-    params.regqueryvalueexa_callback = (UINT_PTR)macdrv_regqueryvalueexa;
-    params.regsetvalueexa_callback = (UINT_PTR)macdrv_regsetvalueexa;
 
     if (MACDRV_CALL(init, &params)) return FALSE;
 

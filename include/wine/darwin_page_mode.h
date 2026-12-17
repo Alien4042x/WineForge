@@ -1,7 +1,7 @@
 /*
- * Verified in-memory compatibility patches for native PE modules.
+ * Darwin Wine host page mode
  *
- * Copyright (C) 2026 Radim Vesely for WineForge
+ * Copyright (C) 2026 Radim Vesely for Hedera
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -17,11 +17,20 @@
  * License along with this library; if not, write to the Free Software
  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
  */
+#ifndef __WINE_DARWIN_PAGE_MODE_H
+#define __WINE_DARWIN_PAGE_MODE_H
 
-#ifndef __WINE_PE_PATCHES_H
-#define __WINE_PE_PATCHES_H
+#include <stdlib.h>
+#include <string.h>
 
-void wineforge_apply_pe_patches( const WCHAR *module_name, const WCHAR *module_path,
-                                 void *module_base, SIZE_T image_size, BOOL is_builtin );
+static inline int darwin_should_use_4k_pages(void)
+{
+    const char *requested = getenv( "WINE_DARWIN_NATIVE_4K" );
 
-#endif /* __WINE_PE_PATCHES_H */
+    if (requested && !strcmp( requested, "0" )) return 0;
+    if (requested && !strcmp( requested, "1" )) return 1;
+    if (__builtin_available(macOS 26.0, *)) return 1;
+    return 0;
+}
+
+#endif

@@ -438,6 +438,16 @@ static VkResult convert_instance_create_info( struct mempool *pool, VkInstanceCr
     driver_funcs->p_map_instance_extensions( &instance->obj.extensions );
     instance->obj.extensions.has_VK_KHR_win32_surface = 0;
 
+#if defined(__APPLE__) && defined(__aarch64__)
+    /* Windows programs do not request portability drivers. Opt in on the
+     * host so that the macOS loader can enumerate MoltenVK. */
+    if (vulkan_funcs.host_extensions.has_VK_KHR_portability_enumeration)
+    {
+        instance->obj.extensions.has_VK_KHR_portability_enumeration = 1;
+        info->flags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
+    }
+#endif
+
     if (instance->obj.extensions.has_VK_EXT_debug_utils || instance->obj.extensions.has_VK_EXT_debug_report)
     {
         rb_init( &instance->objects, vulkan_object_compare );
@@ -496,7 +506,7 @@ static VkResult init_physical_device( struct vulkan_physical_device *physical_de
             extensions.has_ ## x = 1;           \
             TRACE( "  - %s\n", extension );     \
         } else
-        ALL_VK_DEVICE_EXTS
+        WINE_VK_HOST_DEVICE_EXTS
 #undef USE_VK_EXT
         WARN( "Extension %s is not supported.\n", debugstr_a(extension) );
     }
@@ -689,6 +699,11 @@ static VkResult convert_device_create_info( struct vulkan_physical_device *physi
     device->extensions.has_VK_KHR_external_fence_win32 = 0;
     device->extensions.has_VK_KHR_external_semaphore_win32 = 0;
 
+#if defined(__APPLE__) && defined(__aarch64__)
+    /* The host requires this extension on each device that advertises it. */
+    device->extensions.has_VK_KHR_portability_subset = physical_device->extensions.has_VK_KHR_portability_subset;
+#endif
+
     /* For Direct3D VA support. */
     device->extensions.has_VK_EXT_external_memory_dma_buf = physical_device->extensions.has_VK_EXT_external_memory_dma_buf;
     device->extensions.has_VK_EXT_image_drm_format_modifier = physical_device->extensions.has_VK_EXT_image_drm_format_modifier;
@@ -723,7 +738,7 @@ static VkResult convert_device_create_info( struct vulkan_physical_device *physi
 
     if (!(extensions = mem_alloc( pool, sizeof(device->extensions) * 8 * sizeof(*extensions) ))) return VK_ERROR_OUT_OF_HOST_MEMORY;
 #define USE_VK_EXT(x) if (device->extensions.has_ ## x) extensions[count++] = #x;
-    ALL_VK_DEVICE_EXTS
+    WINE_VK_HOST_DEVICE_EXTS
 #undef USE_VK_EXT
 
     TRACE( "Enabling %u host device extensions\n", count );

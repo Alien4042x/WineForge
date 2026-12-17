@@ -760,14 +760,15 @@ static void notify_map_view_of_section( HANDLE handle, void *addr, SIZE_T size, 
                                         ULONG protect, NTSTATUS *ret_status )
 {
     SECTION_IMAGE_INFORMATION info;
-    NTSTATUS status;
+    NTSTATUS status, unmap_status;
 
     if (!pNotifyMapViewOfSection) return;
     if (!NtCurrentTeb()->Tib.ArbitraryUserPointer) return;
     if (NtQuerySection( handle, SectionImageInformation, &info, sizeof(info), NULL )) return;
     status = pNotifyMapViewOfSection( NULL, addr, NULL, size, alloc, protect );
     if (NT_SUCCESS(status)) return;
-    NtUnmapViewOfSection( GetCurrentProcess(), addr );
+    unmap_status = syscall_NtUnmapViewOfSection( NtCurrentProcess(), addr );
+    if (unmap_status) WARN( "failed to unmap rejected view %p, status %lx\n", addr, unmap_status );
     *ret_status = status;
 }
 

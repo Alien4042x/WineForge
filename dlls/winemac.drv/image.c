@@ -249,6 +249,7 @@ CFArrayRef create_app_icon_images(void)
 {
     struct dispatch_callback_params params = {.callback = app_icon_callback};
     CFMutableArrayRef images = NULL;
+    struct app_icon_entry stable_entries[64];
     struct app_icon_entry *entries;
     ULONG ret_len;
     unsigned count;
@@ -257,13 +258,17 @@ CFArrayRef create_app_icon_images(void)
     TRACE("()\n");
 
     if (KeUserDispatchCallback(&params, sizeof(params), (void**)&entries, &ret_len) ||
-        (ret_len % sizeof(*entries)))
+        (ret_len % sizeof(*entries)) || ret_len > sizeof(stable_entries))
     {
         WARN("incorrect callback result\n");
         return NULL;
     }
     count = ret_len / sizeof(*entries);
     if (!count || !entries) return NULL;
+
+    /* The callback result can be reused by calls made while converting icons. */
+    memcpy(stable_entries, entries, ret_len);
+    entries = stable_entries;
 
     images = CFArrayCreateMutable(NULL, count, &kCFTypeArrayCallBacks);
     if (!images)

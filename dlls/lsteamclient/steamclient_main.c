@@ -337,9 +337,14 @@ void *get_unix_buffer( struct u_buffer buf )
     struct steamclient_get_unix_buffer_params params = {.buf = buf};
     void *ret;
 
+    if (!buf.ptr) return NULL;
+
+#ifndef __arm64ec__
     if ((UINT_PTR)buf.ptr == buf.ptr && (UINT_PTR)(buf.ptr + buf.len) == (buf.ptr + buf.len))
         return (void *)(UINT_PTR)buf.ptr;
+#endif
 
+    /* ARM64EC pointers can represent native buffers that the x64 guest cannot read. */
     if (!(params.ptr = ret = HeapAlloc( GetProcessHeap(), 0, buf.len ))) return NULL;
     if (STEAMCLIENT_CALL( steamclient_get_unix_buffer, &params ) || (ret != params.ptr))
     {

@@ -738,9 +738,8 @@ static void sync_env_var( const char *name, bool unset, const char *val )
 }
 
 #ifdef __APPLE__
-/* The FEX wine loader is hardened without allow-dyld-environment-variables, so
- * dyld drops the insert list that would carry the overlay renderer and the
- * notproton shim. Load them by hand instead. */
+/* Hardened macOS Wine needs allow-dyld-environment-variables for dyld to use
+ * the insert list. Load the overlay renderer and notproton shim explicitly. */
 static void load_overlay_libraries( void )
 {
     const char *inserts = getenv( "STEAM_DYLD_INSERT_LIBRARIES" );
@@ -874,11 +873,8 @@ static NTSTATUS steamclient_get_unix_buffer( Params *params, bool wow64 )
     pthread_mutex_lock( &buffer_cache_lock );
     auto iter = buffer_cache.find( params->buf );
     if (iter != buffer_cache.end()) params->ptr = iter->second;
-    else
-    {
-        memcpy( params->ptr, (char *)params->buf, params->buf.len );
-        buffer_cache[params->buf] = params->ptr;
-    }
+    else buffer_cache[params->buf] = params->ptr;
+    memcpy( params->ptr, (char *)params->buf, params->buf.len );
     pthread_mutex_unlock( &buffer_cache_lock );
 
     return 0;

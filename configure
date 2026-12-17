@@ -767,7 +767,6 @@ IOKIT_LIBS
 DISKARBITRATION_LIBS
 COREFOUNDATION_LIBS
 CORETEXT_LIBS
-BSM_LIBS
 CONFIGURE_TARGETS
 DISABLED_SUBDIRS
 SUBDIRS
@@ -889,6 +888,7 @@ build
 PROVISIONING_PROFILE
 CODESIGN_IDENTITY
 system_dllpath
+WINELOADER_DEFS
 ECHO_T
 ECHO_N
 ECHO_C
@@ -931,6 +931,7 @@ SHELL'
 ac_subst_files=''
 ac_user_opts='
 enable_option_checking
+enable_arm_early_reserve
 enable_archs
 enable_win16
 enable_win64
@@ -2657,6 +2658,9 @@ Optional Features:
   --disable-option-checking  ignore unrecognized --enable/--with options
   --disable-FEATURE       do not include FEATURE (same as --enable-FEATURE=no)
   --enable-FEATURE[=ARG]  include FEATURE [ARG=yes]
+  --enable-arm-early-reserve
+                          reserve address space during native ARM64 loader
+                          startup (4 KiB mode only)
   --enable-archs={i386,x86_64,arm,aarch64,arm64ec,none}
                           enable multiple architectures for PE compilation
   --disable-win16         do not include Win16 support
@@ -4294,6 +4298,22 @@ ac_config_headers="$ac_config_headers include/config.h"
 
 
 
+
+
+# darwin-arm64/early-preload-ownership-v1.
+# Check whether --enable-arm-early-reserve was given.
+if test ${enable_arm_early_reserve+y}
+then :
+  enableval=$enable_arm_early_reserve; case "$enableval" in
+       yes|no) ;;
+       *) as_fn_error $? "--enable-arm-early-reserve accepts only yes or no" "$LINENO" 5 ;;
+     esac
+else case e in #(
+  e) enable_arm_early_reserve=no ;;
+esac
+fi
+
+WINELOADER_DEFS=""
 
 
 # Check whether --enable-archs was given.
@@ -6553,6 +6573,14 @@ case $build_os in
   *) toolsext=""
  ;;
 esac
+
+if test "x$enable_arm_early_reserve" = xyes
+then
+    case $HOST_ARCH-$host_os in
+      aarch64-darwin*) ;;
+      *) as_fn_error $? "--enable-arm-early-reserve requires a native Darwin ARM64 host" "$LINENO" 5 ;;
+    esac
+fi
 
 case $host_os in
   mingw32*|cygwin*)
@@ -12401,8 +12429,6 @@ case $host_os in
 
   darwin*)
     LIBEXT="dylib"
-    BSM_LIBS="-lbsm"
-
     DLLFLAGS="$DLLFLAGS -fPIC"
     LDDLLFLAGS="-fPIC"
     enable_winemac_drv=${enable_winemac_drv:-yes}
@@ -12430,7 +12456,13 @@ case $host_os in
       aarch64)
         wine_use_preloader=no
         WINELOADER_PROGRAMS="wine.app"
-        as_fn_append WINELOADER_LDFLAGS " -Wl,-segalign,0x4000,-pagezero_size,0x200000000"
+        if test "x$enable_arm_early_reserve" = xyes
+        then
+            WINELOADER_DEFS="-DWINE_ARM64_EARLY_RESERVE"
+            as_fn_append WINELOADER_LDFLAGS " -Wl,-segalign,0x4000,-pagezero_size,0x100000000,-segaddr,WINE_TOP_DOWN,0x7ff000000000,-segaddr,WFA_NATIVE,0x100100000"
+        else
+            as_fn_append WINELOADER_LDFLAGS " -Wl,-segalign,0x4000,-pagezero_size,0x200000000"
+        fi
         as_fn_append WINELOADER_LDFLAGS " -Wl,-no_fixup_chains"
         { printf '%s\n' "$as_me:${as_lineno-$LINENO}: checking whether the compiler supports -Wl,-x86_64_layout_emulation" >&5
 printf %s "checking whether the compiler supports -Wl,-x86_64_layout_emulation... " >&6; }
@@ -23270,7 +23302,6 @@ wine_fn_config_makefile programs/sort enable_sort
 wine_fn_config_makefile programs/spoolsv enable_spoolsv
 wine_fn_config_makefile programs/start enable_start
 wine_fn_config_makefile programs/steam.exe enable_steam_exe
-
 wine_fn_config_makefile programs/subst enable_subst
 wine_fn_config_makefile programs/svchost enable_svchost
 wine_fn_config_makefile programs/systeminfo enable_systeminfo
@@ -23389,9 +23420,8 @@ fi
 
 as_fn_append wine_rules "
 dlls/ntdll/unix/version.c: dummy
-	@base=\`GIT_DIR=${wine_srcdir}.git git describe HEAD 2>/dev/null || echo \"wine-\$(PACKAGE_VERSION)\"\`; \\
-	wineforge=\`sed -n -e '1{s/^WineForge version[[:space:]]*//;s/^[[:space:]]*//;s/[[:space:]]*\$\$//;p;q;}' ${wine_srcdir}WINEFORGE_VERSION 2>/dev/null\`; \\
-	test -z \"\$\$wineforge\" || base=\"\$\$base (WineForge \$\$wineforge)\"; \\
+	@read -r hedera < \"${wine_srcdir}HEDERA_VERSION\" && test -n \"\$\$hedera\" || exit 1; \\
+	base=\"wine-\$(PACKAGE_VERSION) (Hedera \$\$hedera)\"; \\
 	version=\`printf '%s\n' \"\$\$base\" | sed -n -e '\$\$s/\(.*\)/const char wine_build[] = \"\\1\";/p'\` && (echo \$\$version | cmp -s - \$@) || echo \$\$version >\$@ || (rm -f \$@ && exit 1)
 programs/winetest/build.rc: dummy
 	@build=\"STRINGTABLE { 1 \\\"\`GIT_DIR=${wine_srcdir}.git git rev-parse HEAD 2>/dev/null\`\\\" }\" && (echo \$\$build | cmp -s - \$@) || echo \$\$build >\$@ || (rm -f \$@ && exit 1)
@@ -23400,7 +23430,7 @@ dlls/wineandroid.drv/wine-debug.apk: dlls/wineandroid.drv/build.gradle ${wine_sr
 	mv dlls/wineandroid.drv/build/outputs/apk/debug/wine-debug.apk \$@"
 
 
-EXTERNAL_SUBDIRS="libs/capstone libs/c++ libs/c++abi libs/faudio libs/ffmpeg libs/fluidsynth libs/gsm libs/icucommon libs/icui18n libs/jpeg libs/jxr libs/lcms2 libs/ldap libs/mpg123 libs/musl libs/png libs/sqlite3 libs/symcrypt libs/tiff libs/unwind libs/vkd3d libs/xml2 libs/xslt libs/zlib programs/steam.exe libs/compiler-rt"
+EXTERNAL_SUBDIRS="libs/capstone libs/c++ libs/c++abi libs/faudio libs/ffmpeg libs/fluidsynth libs/gsm libs/icucommon libs/icui18n libs/jpeg libs/jxr libs/lcms2 libs/ldap libs/mpg123 libs/musl libs/png libs/sqlite3 libs/symcrypt libs/tiff libs/unwind libs/vkd3d libs/xml2 libs/xslt libs/zlib libs/compiler-rt"
 
 TAGSFLAGS="--langmap='c:+.idl.l.rh,make:(Make*.in)'"
 
@@ -24105,6 +24135,7 @@ target_alias = $target_alias
 ECHO_C = $ECHO_C
 ECHO_N = $ECHO_N
 ECHO_T = $ECHO_T
+WINELOADER_DEFS = $WINELOADER_DEFS
 system_dllpath = $system_dllpath
 CODESIGN_IDENTITY = $CODESIGN_IDENTITY
 PROVISIONING_PROFILE = $PROVISIONING_PROFILE
@@ -24226,7 +24257,6 @@ READELF = $READELF
 SUBDIRS = $SUBDIRS
 DISABLED_SUBDIRS = $DISABLED_SUBDIRS
 CONFIGURE_TARGETS = $CONFIGURE_TARGETS
-BSM_LIBS = $BSM_LIBS
 CORETEXT_LIBS = $CORETEXT_LIBS
 COREFOUNDATION_LIBS = $COREFOUNDATION_LIBS
 DISKARBITRATION_LIBS = $DISKARBITRATION_LIBS

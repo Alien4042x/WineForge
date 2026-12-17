@@ -152,6 +152,50 @@ static BOOL process_attach( HMODULE module )
     return TRUE;
 }
 
+/* The Epic installer supplies this console-variable section. Preserve an
+ * existing GPU preference and avoid creating a launcher config from scratch. */
+static void ensure_epic_cef_config(void)
+{
+    static const WCHAR portal[] = L"\\Epic Games\\Launcher\\Portal\\Binaries\\Win64\\EpicGamesLauncher.exe";
+    static const WCHAR exe_path[] = L"\\Portal\\Binaries\\Win64\\EpicGamesLauncher.exe";
+    static const WCHAR config_path[] = L"\\Engine\\Config\\Windows\\BaseWindowsEngine.ini";
+    static const WCHAR section[] = L"ConsoleVariables";
+    static const WCHAR key[] = L"r.CEFGPUAcceleration";
+    static const WCHAR missing[] = {1, 0};
+    const UNICODE_STRING *image = &NtCurrentTeb()->Peb->ProcessParameters->ImagePathName;
+    SIZE_T image_len = image->Length / sizeof(WCHAR), base_len;
+    WCHAR value[2], *sections, *config, *name;
+    const DWORD section_capacity = 4096;
+    DWORD len;
+
+    if (image_len < ARRAY_SIZE(portal) - 1 ||
+        wcsnicmp( image->Buffer + image_len - (ARRAY_SIZE(portal) - 1), portal, ARRAY_SIZE(portal) - 1 ))
+        return;
+
+    base_len = image_len - (ARRAY_SIZE(exe_path) - 1);
+    if (!(config = RtlAllocateHeap( GetProcessHeap(), 0, (base_len + ARRAY_SIZE(config_path) + section_capacity) * sizeof(WCHAR) )))
+        return;
+
+    memcpy( config, image->Buffer, base_len * sizeof(WCHAR) );
+    memcpy( config + base_len, config_path, sizeof(config_path) );
+
+    sections = config + base_len + ARRAY_SIZE(config_path);
+    len = GetPrivateProfileSectionNamesW( sections, section_capacity, config );
+    if (len && len < section_capacity - 2)
+    {
+        for (name = sections; *name; name += wcslen( name ) + 1)
+        {
+            if (wcsicmp( name, section )) continue;
+            GetPrivateProfileStringW( section, key, missing, value, ARRAY_SIZE(value), config );
+            if (value[0] == missing[0] && !WritePrivateProfileStringW( section, key, L"0", config ))
+                WARN( "failed to update Epic config %s, error %lu\n", debugstr_w(config), GetLastError() );
+            break;
+        }
+    }
+
+    RtlFreeHeap( GetProcessHeap(), 0, config );
+}
+
 /***********************************************************************
  *           KERNEL initialisation routine
  */
@@ -161,7 +205,9 @@ BOOL WINAPI DllMain( HINSTANCE hinst, DWORD reason, LPVOID reserved )
     {
     case DLL_PROCESS_ATTACH:
         DisableThreadLibraryCalls( hinst );
-        return process_attach( hinst );
+        if (!process_attach( hinst )) return FALSE;
+        ensure_epic_cef_config();
+        break;
     case DLL_PROCESS_DETACH:
         WritePrivateProfileSectionW( NULL, NULL, NULL );
         break;

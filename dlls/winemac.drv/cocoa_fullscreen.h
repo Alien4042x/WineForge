@@ -2,7 +2,7 @@
  * Native macOS fullscreen lifecycle for Wine windows.
  * WineForge-Internal: fullscreen/native-window-v1.
  *
- * Copyright (C) 2026 Radim Vesely for WineForge
+ * Copyright (C) 2026 Radim Vesely for Hedera
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public

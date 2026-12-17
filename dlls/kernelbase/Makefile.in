@@ -5,6 +5,7 @@ IMPORTS   = uuid ntdll
 
 EXTRADLLFLAGS = -nodefaultlibs -nostartfiles
 
+# WineForge-Internal: launcher-compat/shared-cef-process-arguments-v1.
 SOURCES = \
 	console.c \
 	debug.c \

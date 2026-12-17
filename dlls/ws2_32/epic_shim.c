@@ -1,7 +1,7 @@
 /*
  * Epic Online Services MainService compatibility
  *
- * Copyright (C) 2026 Radim Vesely for WineForge
+ * Copyright (C) 2026 Radim Vesely for Hedera
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -101,22 +101,45 @@ static unsigned short epic_eosh_sockaddr_port( const struct sockaddr *addr )
     return 0;
 }
 
-static void epic_eosh_socket_ports( SOCKET s, unsigned short *local_port, unsigned short *peer_port )
-{
-    struct sockaddr_storage addr;
-    int len = sizeof(addr);
-
-    *local_port = *peer_port = 0;
-    if (!getsockname( s, (struct sockaddr *)&addr, &len ))
-        *local_port = epic_eosh_sockaddr_port( (struct sockaddr *)&addr );
-    len = sizeof(addr);
-    if (!getpeername( s, (struct sockaddr *)&addr, &len ))
-        *peer_port = epic_eosh_sockaddr_port( (struct sockaddr *)&addr );
-}
-
 static BOOL epic_eosh_is_port( unsigned short port )
 {
     return port >= EPIC_EOSH_MIN_PORT && port <= EPIC_EOSH_MAX_PORT;
+}
+
+static BOOL epic_eosh_is_loopback( const struct sockaddr *addr, int len )
+{
+    if (len < (int)offsetof(struct sockaddr, sa_data)) return FALSE;
+    if (addr->sa_family == AF_INET && len >= (int)sizeof(struct sockaddr_in))
+        return ((const BYTE *)&((const struct sockaddr_in *)addr)->sin_addr)[0] == 127;
+    if (addr->sa_family == AF_INET6 && len >= (int)sizeof(struct sockaddr_in6))
+    {
+        static const BYTE loopback[] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+        static const BYTE mapped[] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255};
+        const BYTE *bytes = (const BYTE *)&((const struct sockaddr_in6 *)addr)->sin6_addr;
+
+        return !memcmp( bytes, loopback, sizeof(loopback) ) ||
+               (!memcmp( bytes, mapped, sizeof(mapped) ) && bytes[12] == 127);
+    }
+    return FALSE;
+}
+
+static BOOL epic_eosh_is_mainservice_socket( SOCKET s )
+{
+    struct sockaddr_storage addr;
+    int len = sizeof(addr), error = WSAGetLastError();
+    BOOL matched = FALSE;
+
+    if (!getpeername( s, (struct sockaddr *)&addr, &len ) &&
+        epic_eosh_is_loopback( (const struct sockaddr *)&addr, len ))
+    {
+        matched = epic_eosh_is_port( epic_eosh_sockaddr_port( (const struct sockaddr *)&addr ) );
+        len = sizeof(addr);
+        if (!matched && !getsockname( s, (struct sockaddr *)&addr, &len ) &&
+            epic_eosh_is_loopback( (const struct sockaddr *)&addr, len ))
+            matched = epic_eosh_is_port( epic_eosh_sockaddr_port( (const struct sockaddr *)&addr ) );
+    }
+    WSASetLastError( error );
+    return matched;
 }
 
 static BOOL epic_eosh_is_socket_tracked( SOCKET s )
@@ -246,7 +269,6 @@ static BOOL epic_eosh_match_header_name( const char *line, int len, const char *
 BOOL epic_shim_prepare_send( SOCKET s, WSABUF *buffers, DWORD buffer_count,
                                            WSABUF *modified, char **modified_buf, DWORD *original_len )
 {
-    unsigned short local_port, peer_port;
     const char *buf, *remove_start = NULL, *remove_end = NULL;
     char line[640];
     int len, headers_len, pos = 0, new_len;
@@ -258,8 +280,7 @@ BOOL epic_shim_prepare_send( SOCKET s, WSABUF *buffers, DWORD buffer_count,
     if (buffer_count != 1 || !buffers || !buffers[0].buf || !buffers[0].len) return FALSE;
     if (!epic_eosh_is_epic_process()) return FALSE;
 
-    epic_eosh_socket_ports( s, &local_port, &peer_port );
-    if (!epic_eosh_is_port( local_port ) && !epic_eosh_is_port( peer_port )) return FALSE;
+    if (!epic_eosh_is_mainservice_socket( s )) return FALSE;
 
     buf = buffers[0].buf;
     len = buffers[0].len;
@@ -935,7 +956,7 @@ static void epic_eosh_maybe_shim_http_response( SOCKET s, WSABUF *buffers, DWORD
         *byte_count > buffers[0].len) return;
     if (!epic_eosh_is_epic_process()) return;
     AcquireSRWLockExclusive( &epic_eosh_lock );
-    if (!epic_eosh_is_socket_tracked( s )) goto done;
+    if (!epic_eosh_is_socket_tracked( s ) || !epic_eosh_is_mainservice_socket( s )) goto done;
 
     len = min( buffers[0].len, (DWORD)*byte_count );
     type = epic_eosh_get_socket_request_type( s );
@@ -963,15 +984,13 @@ done:
 static void epic_eosh_maybe_track_http( const char *direction, SOCKET s, const WSABUF *buffers,
                                         DWORD buffer_count, DWORD byte_count )
 {
-    unsigned short local_port, peer_port;
     char line[640];
     const char *buf;
     DWORD len;
 
     if (!buffer_count || !buffers || !byte_count) return;
     if (!epic_eosh_is_epic_process()) return;
-    epic_eosh_socket_ports( s, &local_port, &peer_port );
-    if (!epic_eosh_is_port( local_port ) && !epic_eosh_is_port( peer_port )) return;
+    if (!epic_eosh_is_mainservice_socket( s )) return;
 
     buf = buffers[0].buf;
     len = min( buffers[0].len, byte_count );
@@ -996,7 +1015,7 @@ static void epic_eosh_maybe_track_http( const char *direction, SOCKET s, const W
         goto done;
     }
 
-    if (!epic_eosh_is_socket_tracked( s )) goto done;
+    if (!epic_eosh_is_socket_tracked( s ) || !epic_eosh_is_mainservice_socket( s )) goto done;
     if (!strcmp( direction, "send" ))
     {
         if (epic_eosh_get_socket_request_type( s ) == EPIC_EOSH_REQUEST_POST_INSTALL_OPERATION &&

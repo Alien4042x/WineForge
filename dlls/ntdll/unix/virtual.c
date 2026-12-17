@@ -70,6 +70,7 @@
 # include <mach/task.h>
 # include <mach/thread_state.h>
 # include <mach/vm_map.h>
+# include <mach/vm_statistics.h>
 #undef host_page_size
 #endif
 
@@ -805,36 +806,6 @@ static NTSTATUS load_builtin_unixlib( void *module, BOOL wow, const void **funcs
 
 
 /***********************************************************************
- *           load_builtin_unixlib_now
- *
- * WineForge internal: force-load a redirected D3DMetal unixlib before
- * the normal unix-call entrypoint lookup path runs.
- */
-NTSTATUS load_builtin_unixlib_now( void *module )
-{
-    sigset_t sigset;
-    NTSTATUS status = STATUS_DLL_NOT_FOUND;
-    struct builtin_module *builtin;
-
-    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
-    if ((builtin = get_builtin_module( module )))
-    {
-        if (builtin->unix_path && !builtin->unix_handle)
-        {
-            TRACE_(module)( "immediately loading unixlib %s for module %p\n",
-                            debugstr_a(builtin->unix_path), module );
-            builtin->unix_handle = dlopen( builtin->unix_path, RTLD_NOW );
-            if (!builtin->unix_handle)
-                WARN_(module)( "failed to load %s: %s\n", debugstr_a(builtin->unix_path), dlerror() );
-        }
-        if (builtin->unix_handle) status = STATUS_SUCCESS;
-    }
-    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
-    return status;
-}
-
-
-/***********************************************************************
  *           set_builtin_unixlib_name
  */
 NTSTATUS set_builtin_unixlib_name( void *module, const char *name )
@@ -1386,6 +1357,7 @@ static struct wine_rb_entry *find_view_inside_range( void **base_ptr, void **end
  * Try mmaping some expected free memory region, eventually stepping and
  * retrying inside it, and return where it actually succeeded, or NULL.
  */
+/* darwin-arm64/vm-search-next-region-v1. */
 static void* try_map_free_area( void *base, void *end, ptrdiff_t step,
                                 void *start, size_t size, int unix_prot )
 {
@@ -1399,6 +1371,37 @@ static void* try_map_free_area( void *base, void *end, ptrdiff_t step,
                  strerror(errno), start, (char *)start + size, unix_prot );
             return NULL;
         }
+#if defined(__APPLE__) && defined(__aarch64__)
+        if (step > 0)
+        {
+            mach_vm_address_t request = (mach_vm_address_t)start;
+            mach_vm_address_t region = request;
+            mach_vm_size_t region_size = 0;
+            vm_region_basic_info_data_64_t info;
+            mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+            mach_port_t object = MACH_PORT_NULL;
+            kern_return_t ret;
+
+            ret = mach_vm_region( mach_task_self(), &region, &region_size, VM_REGION_BASIC_INFO_64,
+                                  (vm_region_info_t)&info, &count, &object );
+            if (MACH_PORT_VALID(object)) mach_port_deallocate( mach_task_self(), object );
+            errno = EEXIST;
+
+            /* Every intermediate candidate would still intersect this mapping.
+             * The fixed claim in the next iteration checks the new address. */
+            if (ret == KERN_SUCCESS && region_size && (region <= request || region - request < size) &&
+                region_size <= ~(mach_vm_address_t)0 - region && region + region_size > request)
+            {
+                mach_vm_size_t distance = region + region_size - request;
+                mach_vm_size_t steps = (distance - 1) / step + 1;
+                mach_vm_size_t available = (mach_vm_address_t)end - request - size;
+
+                if (steps > available / step) return NULL;
+                start = (char *)start + steps * step;
+                continue;
+            }
+        }
+#endif
         if ((step > 0 && (char *)end - (char *)start < step) ||
             (step < 0 && (char *)start - (char *)base < -step) ||
             step == 0)
@@ -1812,7 +1815,9 @@ static int mprotect_range( void *base, size_t size, BYTE set, BYTE clear )
  *
  * Change the protection of a range of pages.
  */
-static BOOL set_vprot( struct file_view *view, void *base, size_t size, BYTE vprot )
+/* darwin-arm64/deferred-image-host-protection-v1.
+ * Publish all logical image protections before applying host-page protections. */
+static void set_vprot_metadata( struct file_view *view, void *base, size_t size, BYTE vprot )
 {
     if (!use_kernel_writewatch && view->protect & VPROT_WRITEWATCH)
     {
@@ -1826,6 +1831,11 @@ static BOOL set_vprot( struct file_view *view, void *base, size_t size, BYTE vpr
         else if (use_kernel_writewatch && view->protect & VPROT_WRITEWATCH) vprot &= ~VPROT_WRITEWATCH;
         set_page_vprot( base, size, vprot );
     }
+}
+
+static BOOL set_vprot( struct file_view *view, void *base, size_t size, BYTE vprot )
+{
+    set_vprot_metadata( view, base, size, vprot );
     return !mprotect_range( base, size, 0, 0 );
 }
 
@@ -2654,6 +2664,10 @@ static void *get_host_addr_space_limit(void)
  */
 static BOOL is_write_exec_disallowed( void *addr )
 {
+#if defined(__APPLE__) && defined(__aarch64__)
+    /* Native Darwin keeps writable and executable host mappings separate. */
+    return TRUE;
+#else
     if (mprotect( addr, host_page_size, PROT_READ | PROT_WRITE | PROT_EXEC ))
     {
         if (errno != EACCES) return FALSE;
@@ -2662,6 +2676,7 @@ static BOOL is_write_exec_disallowed( void *addr )
     }
     mprotect( addr, host_page_size, PROT_READ | PROT_WRITE );
     return FALSE;
+#endif
 }
 
 #ifdef __aarch64__
@@ -3122,7 +3137,11 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
 
     /* set the image protections */
 
+#if defined(__APPLE__) && defined(__aarch64__)
+    set_vprot_metadata( view, ptr, ROUND_SIZE( 0, header_size, align_mask ), VPROT_COMMITTED | VPROT_READ );
+#else
     set_vprot( view, ptr, ROUND_SIZE( 0, header_size, align_mask ), VPROT_COMMITTED | VPROT_READ );
+#endif
 
     for (i = 0; i < nt->FileHeader.NumberOfSections; i++)
     {
@@ -3138,10 +3157,43 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
         if (sec[i].Characteristics & IMAGE_SCN_MEM_WRITE)   vprot |= VPROT_WRITECOPY;
         if (sec[i].Characteristics & IMAGE_SCN_MEM_EXECUTE) vprot |= VPROT_EXEC;
 
+#if defined(__APPLE__) && defined(__aarch64__)
+        if (sec[i].Misc.VirtualSize || sec[i].SizeOfRawData)
+            set_vprot_metadata( view, ptr + sec[i].VirtualAddress, size, vprot );
+#else
         if (!set_vprot( view, ptr + sec[i].VirtualAddress, size, vprot ) && (vprot & VPROT_EXEC))
             ERR( "failed to set %08x protection on %s section %.8s, noexec filesystem?\n",
                  sec[i].Characteristics, debugstr_us(nt_name), sec[i].Name );
+#endif
     }
+
+#if defined(__APPLE__) && defined(__aarch64__)
+    if (mprotect_range( ptr, ROUND_SIZE( 0, header_size, align_mask ), 0, 0 ))
+    {
+        ERR( "failed to set final host protection on %s image header: %s\n",
+             debugstr_us(nt_name), strerror(errno) );
+        status = STATUS_ACCESS_DENIED;
+        goto done;
+    }
+    for (i = 0; i < nt->FileHeader.NumberOfSections; i++)
+    {
+        SIZE_T size;
+
+        if (!sec[i].Misc.VirtualSize && !sec[i].SizeOfRawData) continue;
+        if (sec[i].Misc.VirtualSize)
+            size = ROUND_SIZE( sec[i].VirtualAddress, sec[i].Misc.VirtualSize, align_mask );
+        else
+            size = ROUND_SIZE( sec[i].VirtualAddress, sec[i].SizeOfRawData, align_mask );
+
+        if (mprotect_range( ptr + sec[i].VirtualAddress, size, 0, 0 ))
+        {
+            ERR( "failed to set final host protection on %s section %.8s: %s\n",
+                 debugstr_us(nt_name), sec[i].Name, strerror(errno) );
+            status = STATUS_ACCESS_DENIED;
+            goto done;
+        }
+    }
+#endif
 
 #ifdef VALGRIND_LOAD_PDB_DEBUGINFO
     VALGRIND_LOAD_PDB_DEBUGINFO(fd, ptr, total_size, ptr - (char *)wine_server_get_ptr( image_info->base ));
@@ -4573,6 +4625,27 @@ static NTSTATUS grow_thread_stack( struct thread_data *data, char *page, struct 
 }
 
 
+/* darwin-arm64/native-wx-fault-routing-v1.
+ * The host protection aggregates its 4KiB guest pages. Only switch its mode
+ * for an access the faulting guest page itself allows. */
+static BOOL restore_write_exec_access( const void *addr, char *page, BYTE vprot, BOOL write )
+{
+#if defined(__APPLE__) && defined(__aarch64__)
+    BYTE logical_vprot = get_page_vprot( addr );
+
+    if (!(logical_vprot & VPROT_COMMITTED) || (logical_vprot & VPROT_GUARD)) return FALSE;
+    if (write)
+    {
+        if (!(logical_vprot & (VPROT_WRITE | VPROT_WRITECOPY)) ||
+            (logical_vprot & VPROT_WRITEWATCH)) return FALSE;
+    }
+    else if (!(logical_vprot & VPROT_EXEC)) return FALSE;
+#endif
+    if (!is_write_exec_fault( page, vprot )) return FALSE;
+    return !mprotect_range( page, host_page_size, 0, write ? VPROT_EXEC : VPROT_WRITE | VPROT_WRITECOPY );
+}
+
+
 /***********************************************************************
  *           virtual_handle_fault
  */
@@ -4593,27 +4666,6 @@ NTSTATUS virtual_handle_fault( struct thread_data *data, EXCEPTION_RECORD *rec, 
     {
         WARN( "treating read fault in a readable page as a write fault, addr %p\n", addr );
         err = EXCEPTION_WRITE_FAULT;
-    }
-
-    /* CW Hack 24945 */
-    if (err == EXCEPTION_WRITE_FAULT &&
-        ((get_unix_prot( vprot ) & (PROT_WRITE | PROT_EXEC)) == (PROT_WRITE | PROT_EXEC)))
-    {
-        FIXME( "write fault on a writable executable page, addr %p\n", addr );
-        mprotect_range( page, page_size, 0, VPROT_EXEC );
-        mprotect_range( page, page_size, VPROT_EXEC, 0 );
-        ret = STATUS_SUCCESS;
-        goto done;
-    }
-
-    /* CW Hack 25719 */
-    if (err == EXCEPTION_EXECUTE_FAULT && (get_unix_prot( vprot ) & PROT_EXEC))
-    {
-        FIXME( "execute fault on an executable page, addr %p\n", addr );
-        mprotect_range( page, page_size, 0, VPROT_EXEC );
-        mprotect_range( page, page_size, VPROT_EXEC, 0 );
-        ret = STATUS_SUCCESS;
-        goto done;
     }
 #endif
 
@@ -4644,11 +4696,7 @@ NTSTATUS virtual_handle_fault( struct thread_data *data, EXCEPTION_RECORD *rec, 
                 mprotect_range( page, host_page_size, 0, 0 );
             }
         }
-        else if (is_write_exec_fault( page, vprot ))
-        {
-            mprotect_range( page, host_page_size, 0, VPROT_EXEC );
-            ret = STATUS_SUCCESS;
-        }
+        else if (restore_write_exec_access( addr, page, vprot, TRUE )) ret = STATUS_SUCCESS;
         /* ignore fault if page is writable now */
         if (get_unix_prot( get_host_page_vprot( page )) & PROT_WRITE)
         {
@@ -4656,17 +4704,8 @@ NTSTATUS virtual_handle_fault( struct thread_data *data, EXCEPTION_RECORD *rec, 
                 ret = STATUS_SUCCESS;
         }
     }
-    else if (err == EXCEPTION_EXECUTE_FAULT)
-    {
-        if (is_write_exec_fault( page, vprot ))
-        {
-            mprotect_range( page, host_page_size, 0, VPROT_WRITE | VPROT_WRITECOPY );
-            ret = STATUS_SUCCESS;
-        }
-    }
-#ifdef __APPLE__
-done:
-#endif
+    else if (err == EXCEPTION_EXECUTE_FAULT && restore_write_exec_access( addr, page, vprot, FALSE ))
+        ret = STATUS_SUCCESS;
     mutex_unlock( &virtual_mutex );
     rec->ExceptionCode = ret;
     return ret;
@@ -5537,15 +5576,13 @@ NTSTATUS WINAPI NtProtectVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T 
         if (get_committed_size( view, base, size, &vprot, VPROT_COMMITTED ) >= size && (vprot & VPROT_COMMITTED))
         {
             old = get_win32_prot( vprot, view->protect );
-#if defined(__APPLE__) && defined(__x86_64__)
-            /* WineForge-Internal: launcher-compat/battlenet-cef-cow-protection-v1. */
-            if (battlenet_cef_cow_compat_enabled() && (view->protect & SEC_IMAGE) &&
+#if defined(__APPLE__) && defined(__aarch64__)
+            /* Report the PE32 Battle.net renderer's expected prior protection. */
+            if (wineforge_battlenet_cef_cow && (view->protect & SEC_IMAGE) &&
                 (new_prot & 0xff) == PAGE_READONLY)
             {
-                if ((old & 0xff) == PAGE_WRITECOPY)
-                    old = (old & ~0xff) | PAGE_READWRITE;
-                else if ((old & 0xff) == PAGE_EXECUTE_WRITECOPY)
-                    old = (old & ~0xff) | PAGE_EXECUTE_READWRITE;
+                if ((old & 0xff) == PAGE_WRITECOPY) old = (old & ~0xff) | PAGE_READWRITE;
+                else if ((old & 0xff) == PAGE_EXECUTE_WRITECOPY) old = (old & ~0xff) | PAGE_EXECUTE_READWRITE;
             }
 #endif
             status = set_protection( view, base, size, new_prot );
@@ -5675,6 +5712,48 @@ static struct file_view *get_memory_region_size( char *base, char **region_start
 }
 
 
+/* WineForge-Internal: darwin-arm64/query-external-metal-shared-memory-v1.
+ * Metal can expose IOAccelerator shared buffers allocated outside Wine views.
+ * Preserve real host read/write permissions for those guest-visible pointers. */
+#if defined(__APPLE__) && defined(__aarch64__)
+static BOOL fill_metal_shared_memory_info( const void *addr, const void *wine_end,
+                                           MEMORY_BASIC_INFORMATION *info )
+{
+    mach_vm_address_t address = (mach_vm_address_t)addr;
+    mach_vm_size_t size = 0;
+    natural_t depth = 0;
+    vm_region_submap_info_data_64_t region;
+    mach_msg_type_number_t count;
+    kern_return_t status;
+    UINT_PTR end;
+
+    for (;;)
+    {
+        count = VM_REGION_SUBMAP_INFO_COUNT_64;
+        status = mach_vm_region_recurse( mach_task_self(), &address, &size, &depth,
+                                         (vm_region_recurse_info_t)&region, &count );
+        if (status != KERN_SUCCESS || count < VM_REGION_SUBMAP_INFO_COUNT_64) return FALSE;
+        if (!region.is_submap) break;
+        if (++depth > 32) return FALSE;
+    }
+    if (!size || address > (UINT_PTR)addr || size > ~(UINT_PTR)0 - address ||
+        (UINT_PTR)addr >= address + size || region.user_tag != VM_MEMORY_IOACCELERATOR ||
+        !(region.protection & VM_PROT_READ) || (region.protection & VM_PROT_EXECUTE)) return FALSE;
+    end = min( (UINT_PTR)wine_end, address + size );
+    if (end <= (UINT_PTR)addr) return FALSE;
+
+    info->BaseAddress = (void *)addr;
+    info->AllocationBase = (void *)address;
+    info->RegionSize = end - (UINT_PTR)addr;
+    info->State = MEM_COMMIT;
+    info->Protect = (region.protection & VM_PROT_WRITE) ? PAGE_READWRITE : PAGE_READONLY;
+    info->AllocationProtect = info->Protect;
+    info->Type = MEM_PRIVATE;
+    return TRUE;
+}
+#endif
+
+
 static unsigned int fill_basic_memory_info( const void *addr, MEMORY_BASIC_INFORMATION *info )
 {
     char *base, *alloc_base, *alloc_end;
@@ -5713,6 +5792,9 @@ static unsigned int fill_basic_memory_info( const void *addr, MEMORY_BASIC_INFOR
             info->AllocationBase    = 0;
             info->AllocationProtect = 0;
             info->Type              = 0;
+#if defined(__APPLE__) && defined(__aarch64__)
+            fill_metal_shared_memory_info( base, alloc_end, info );
+#endif
         }
     }
     else
@@ -6818,55 +6900,6 @@ NTSTATUS WINAPI NtReadVirtualMemory( HANDLE process, const void *addr, void *buf
     return status;
 }
 
-#ifdef __APPLE__
-static int is_process_translated(void)
-{
-    static int translated_status, did_check;
-
-    if (!did_check)
-    {
-        int ret = 0;
-        size_t size = sizeof(ret);
-
-        if (sysctlbyname( "sysctl.proc_translated", &ret, &size, NULL, 0 ) == -1)
-            translated_status = 0;
-        else
-            translated_status = ret;
-
-        did_check = 1;
-    }
-
-    return translated_status;
-}
-
-/* CW HACK 18947
- * If mach_vm_write() is used to modify code cross-process (which is how we implement
- * NtWriteVirtualMemory), Rosetta won't notice the change and will execute the "old" code.
- *
- * To work around this, after the write completes,
- * toggle the executable bit (from inside the target process) on/off for any executable
- * pages that were modified, to force Rosetta to re-translate it.
- */
-static void refresh_rosetta_code_translation( HANDLE process, void *addr, SIZE_T size )
-{
-    MEMORY_BASIC_INFORMATION info;
-    NTSTATUS status;
-    SIZE_T ret;
-
-    if (!is_process_translated()) return;
-
-    status = NtQueryVirtualMemory( process, addr, MemoryBasicInformation, &info, sizeof(info), &ret );
-    if (!status && (info.AllocationProtect & 0xf0))
-    {
-        DWORD origprot, noexec = info.AllocationProtect & ~0xf0;
-
-        if (!noexec) noexec = PAGE_NOACCESS;
-        NtProtectVirtualMemory( process, &addr, &size, noexec, &origprot );
-        NtProtectVirtualMemory( process, &addr, &size, origprot, &noexec );
-    }
-}
-#endif
-
 
 /***********************************************************************
  *             NtWriteVirtualMemory   (NTDLL.@)
@@ -6888,10 +6921,6 @@ NTSTATUS WINAPI NtWriteVirtualMemory( HANDLE process, void *addr, const void *bu
             size = reply->written;
         }
         SERVER_END_REQ;
-#ifdef __APPLE__
-        /* WineForge internal: refresh only after a successful remote write. */
-        if (!status) refresh_rosetta_code_translation( process, addr, size );
-#endif
     }
     else
     {

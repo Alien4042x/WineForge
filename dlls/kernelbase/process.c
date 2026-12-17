@@ -521,6 +521,7 @@ done:
     return ret;
 }
 
+/* WineForge-Internal: launcher-compat/shared-cef-process-arguments-v1. */
 static BOOL append_process_args( WCHAR **cmd_line, const WCHAR *append )
 {
     WCHAR *new_cmdline;

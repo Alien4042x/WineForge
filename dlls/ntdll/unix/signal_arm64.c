@@ -67,6 +67,8 @@ WINE_DEFAULT_DEBUG_CHANNEL(seh);
 #define NTDLL_DWARF_H_NO_UNWINDER
 #include "dwarf.h"
 
+#include "signal_arm64_darwin.h"
+
 struct arm64_thread_data
 {
     BOOL suspend_pending;
@@ -313,7 +315,7 @@ static void restore_fpu( const CONTEXT *context, ucontext_t *sigcontext )
  */
 static inline struct thread_data *init_handler( ucontext_t *sigcontext )
 {
-#ifdef __APPLE__
+#if defined(__APPLE__) && !defined(__WINE_DARWIN_CUSTOM_X18)
     /* If enabled, disable the custom x18 ABI and set the low bit of uc_link for later reference. */
     if (os_custom_x18_abi_enabled())
     {
@@ -330,7 +332,7 @@ static inline struct thread_data *init_handler( ucontext_t *sigcontext )
  */
 static inline void leave_handler( struct thread_data *data, ucontext_t *sigcontext )
 {
-#ifdef __APPLE__
+#if defined(__APPLE__) && !defined(__WINE_DARWIN_CUSTOM_X18)
     if (!is_inside_signal_stack( data, (void *)SP_sig(sigcontext )) &&
         !is_inside_syscall( data, SP_sig(sigcontext )))
     {
@@ -373,11 +375,12 @@ static void save_context( CONTEXT *context, const ucontext_t *sigcontext )
  *
  * Build a sigcontext from the register values.
  */
-static void restore_context( struct thread_data *data, const CONTEXT *context, ucontext_t *sigcontext )
+static void restore_context( struct thread_data *data, const CONTEXT *context, ucontext_t *sigcontext,
+                             BOOL native_context )
 {
     DWORD i;
 
-    if (is_emulated_code( context->Pc ))
+    if (!native_context && is_emulated_code( context->Pc ))
     {
         CONTEXT *user_context = (CONTEXT *)((context->Sp - sizeof(CONTEXT)) & ~15);
 
@@ -874,7 +877,7 @@ static void setup_raise_exception( struct thread_data *data, ucontext_t *sigcont
         NTSTATUS status = send_debug_event( data, rec, context, TRUE );
         if (status == DBG_CONTINUE || status == DBG_EXCEPTION_HANDLED)
         {
-            restore_context( data, context, sigcontext );
+            restore_context( data, context, sigcontext, FALSE );
             return;
         }
     }
@@ -998,7 +1001,7 @@ __ASM_GLOBAL_FUNC( call_user_mode_callback,
                    "stp d12, d13, [x29, #0x80]\n\t"
                    "stp d14, d15, [x29, #0x90]\n\t"
                    "stp x1, x2, [x29, #0xa0]\n\t" /* ret_ptr, ret_len */
-#ifdef __APPLE__
+#if defined(__APPLE__) && !defined(__WINE_DARWIN_CUSTOM_X18)
                    "mov x20, x0\n\t"
                    "mov x21, x3\n\t"
                    "mov x22, x4\n\t"
@@ -1008,25 +1011,33 @@ __ASM_GLOBAL_FUNC( call_user_mode_callback,
                    "mov x3,  x21\n\t"
                    "mov x0,  x20\n\t"
 #endif
-                   "mov x18, x4\n\t"              /* teb */
+                   "mov " __WINE_ARM64_TEB_REGISTER_ASM ", x4\n\t" /* teb */
                    "mrs x1, fpcr\n\t"
                    "mrs x2, fpsr\n\t"
                    "bfi x1, x2, #0, #32\n\t"
-                   "ldr x2, [x18]\n\t"            /* teb->Tib.ExceptionList */
+                   "ldr x2, [" __WINE_ARM64_TEB_REGISTER_ASM "]\n\t" /* teb->Tib.ExceptionList */
                    "stp x1, x2, [x29, #0xb0]\n\t"
 
-                   "ldr x7, [x18, #0x378]\n\t"    /* thread_data->syscall_frame */
+                   "ldr x7, [" __WINE_ARM64_TEB_REGISTER_ASM ", #0x378]\n\t" /* thread_data->syscall_frame */
                    "sub x1, sp, #0x330\n\t"       /* sizeof(struct syscall_frame) */
-                   "str x1, [x18, #0x378]\n\t"    /* thread_data->syscall_frame */
+                   "str x1, [" __WINE_ARM64_TEB_REGISTER_ASM ", #0x378]\n\t" /* thread_data->syscall_frame */
                    "add x8, x29, #0xd0\n\t"
                    "stp x7, x8, [x1, #0x110]\n\t" /* frame->prev_frame,syscall_cfa */
-                   "ldr w11, [x18, #0x380]\n\t"   /* thread_data->syscall_trace */
+                   "ldr w11, [" __WINE_ARM64_TEB_REGISTER_ASM ", #0x380]\n\t" /* thread_data->syscall_trace */
                    "cbnz x11, 2f\n\t"
                    /* switch to user stack */
-                   "1:mov sp, x0\n\t"             /* user_sp */
+                   "1:\n\t"
+#if defined(__APPLE__) && defined(__WINE_DARWIN_CUSTOM_X18)
+                   "stp x0, x3, [sp, #-16]!\n\t"
+                   "bl " __ASM_NAME("darwin_enter_windows_abi") "\n\t"
+                   "ldp x0, x3, [sp], #16\n\t"
+                   /* SIGUSR1 can jump straight to the callback after the stack switch. */
+                   "mov x18, x24\n\t" /* Windows TEB at PE callback entry */
+#endif
+                   "mov sp, x0\n\t"             /* user_sp */
                    __ASM_LOCAL_LABEL("call_user_mode_callback_user_stack") ":\n\t"
                    "br x3\n"
-                   "2:\tmov x19, x18\n\t"         /* teb */
+                   "2:\tmov x19, " __WINE_ARM64_TEB_REGISTER_ASM "\n\t" /* teb */
                    "mov x20, x0\n\t"              /* user_sp */
                    "mov x21, x3\n\t"              /* func */
                    "mov sp, x1\n\t"
@@ -1034,7 +1045,7 @@ __ASM_GLOBAL_FUNC( call_user_mode_callback,
                    "ldp w2, w0, [x20, #8]\n\t"    /* len, id */
                    "str x0, [x29, #0xc0]\n\t"     /* id */
                    "bl " __ASM_NAME("trace_usercall") "\n\t"
-                   "mov x18, x19\n\t"             /* teb */
+                   "mov " __WINE_ARM64_TEB_REGISTER_ASM ", x19\n\t" /* teb */
                    "mov x0, x20\n\t"              /* user_sp */
                    "mov x3, x21\n\t"
                    "b 1b" )
@@ -1218,7 +1229,11 @@ static BOOL handle_syscall_fault( struct thread_data *data, ucontext_t *context,
     {
         TRACE( "returning to user mode ip=%p ret=%08x\n", (void *)frame->pc, rec->ExceptionCode );
         REGn_sig(0, context)  = rec->ExceptionCode;
+#if defined(__APPLE__) && defined(__WINE_DARWIN_CUSTOM_X18)
+        REGn_sig(24, context) = (ULONG_PTR)data->teb;
+#else
         REGn_sig(1, context)  = (ULONG_PTR)data->teb;
+#endif
         SP_sig(context)       = (ULONG_PTR)frame;
         PC_sig(context)       = (ULONG_PTR)__wine_syscall_dispatcher_return;
         return TRUE;
@@ -1533,6 +1548,10 @@ static void usr1_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
     struct thread_data *data = init_handler( sigcontext );
     CHPE_V2_CPU_AREA_INFO *chpe;
     CONTEXT context;
+    BOOL preserve_entry = FALSE, resume_native_context = FALSE;
+#if defined(__APPLE__) && defined(__WINE_DARWIN_CUSTOM_X18)
+    ULONG_PTR entry_pc = PC_sig(sigcontext);
+#endif
 
     extern const ULONG_PTR __wine_syscall_dispatcher_kernel_stack_ptr;
     extern const ULONG_PTR __wine_syscall_dispatcher_user_stack;
@@ -1540,15 +1559,26 @@ static void usr1_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
     extern const ULONG_PTR __wine_unix_call_dispatcher_user_stack;
     extern const ULONG_PTR call_user_mode_callback_user_stack_ptr;
 
+#if defined(__APPLE__) && defined(__WINE_DARWIN_CUSTOM_X18)
+    /* TLS recovery spills on the user stack before the kernel-stack switch.
+     * Keep the existing cooperative suspend decision, then resume that exact
+     * prologue instead of publishing its temporary SP as the caller SP. */
+    preserve_entry = data->teb &&
+        (((ULONG_PTR)__wine_syscall_dispatcher <= entry_pc &&
+          entry_pc < __wine_syscall_dispatcher_kernel_stack_ptr) ||
+         ((ULONG_PTR)__wine_unix_call_dispatcher <= entry_pc &&
+          entry_pc < __wine_unix_call_dispatcher_kernel_stack_ptr));
+#endif
+
     /* if we're in a syscall dispatcher, but not yet on the syscall stack, construct
      * the frame now from the signal context. */
-    if ((ULONG_PTR)__wine_syscall_dispatcher <= PC_sig(sigcontext) &&
+    if (!preserve_entry && (ULONG_PTR)__wine_syscall_dispatcher <= PC_sig(sigcontext) &&
         PC_sig(sigcontext) < __wine_syscall_dispatcher_kernel_stack_ptr)
     {
         save_syscall_entry_frame( sigcontext );
         PC_sig(sigcontext) = __wine_syscall_dispatcher_kernel_stack_ptr;
     }
-    else if ((ULONG_PTR)__wine_unix_call_dispatcher <= PC_sig(sigcontext) &&
+    else if (!preserve_entry && (ULONG_PTR)__wine_unix_call_dispatcher <= PC_sig(sigcontext) &&
         PC_sig(sigcontext) < __wine_unix_call_dispatcher_kernel_stack_ptr)
     {
         save_syscall_entry_frame( sigcontext );
@@ -1580,7 +1610,7 @@ static void usr1_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
             arm64_thread_data( data )->suspend_pending = TRUE;
         }
     }
-    else if (is_inside_syscall( data, SP_sig(sigcontext) ))
+    else if (!preserve_entry && is_inside_syscall( data, SP_sig(sigcontext) ))
     {
         context.ContextFlags = CONTEXT_FULL | CONTEXT_ARM64_X18 | CONTEXT_EXCEPTION_REQUEST;
         NtGetContextThread( GetCurrentThread(), &context );
@@ -1592,7 +1622,18 @@ static void usr1_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
         save_context( &context, sigcontext );
         context.ContextFlags |= CONTEXT_EXCEPTION_REPORTING;
         wait_suspend( &context );
-        restore_context( data, &context, sigcontext );
+#if defined(__APPLE__) && defined(__WINE_DARWIN_CUSTOM_X18)
+        /* This context came from native ARM64 execution, including macOS callees
+         * outside the dispatcher. Preserve that identity if suspension kept its PC. */
+        resume_native_context = context.Pc == entry_pc;
+#endif
+        restore_context( data, &context, sigcontext, resume_native_context );
+#if defined(__APPLE__) && defined(__WINE_DARWIN_CUSTOM_X18)
+        /* Entry code restores the canonical TEB before use. Preserve its
+         * interrupted private x24 while resuming the same native instruction. */
+        if (preserve_entry && context.Pc == entry_pc)
+            REGn_sig( 24, sigcontext ) = context.X[24];
+#endif
         return;
     }
     leave_handler( data, sigcontext );
@@ -1683,6 +1724,38 @@ void signal_free_thread( TEB *teb )
 }
 
 
+#if defined(__APPLE__) && defined(__WINE_DARWIN_CUSTOM_X18)
+static void darwin_signal_handler( int signal, siginfo_t *info, void *context )
+{
+    ucontext_t *uc = context;
+    ULONG_PTR before_pc = PC_sig(uc);
+    BOOL custom = FALSE;
+    if (__builtin_available(macOS 26.4, *))
+    {
+        custom = os_custom_x18_abi_enabled();
+        if (custom) os_set_custom_x18_abi_enabled( false );
+    }
+    switch (signal)
+    {
+    case SIGINT: int_handler( signal, info, context ); break;
+    case SIGFPE: fpe_handler( signal, info, context ); break;
+    case SIGABRT: abrt_handler( signal, info, context ); break;
+    case SIGQUIT: quit_handler( signal, info, context ); break;
+    case SIGUSR1: usr1_handler( signal, info, context ); break;
+    case SIGUSR2: usr2_handler( signal, info, context ); break;
+    case SIGTRAP: trap_handler( signal, info, context ); break;
+    case SIGBUS: case SIGSEGV: segv_handler( signal, info, context ); break;
+    case SIGILL: ill_handler( signal, info, context ); break;
+    }
+    if (PC_sig(uc) == (ULONG_PTR)__wine_syscall_dispatcher_return ||
+        PC_sig(uc) == (ULONG_PTR)longjmp) custom = FALSE;
+    else if (PC_sig(uc) == (ULONG_PTR)pKiUserExceptionDispatcher ||
+             PC_sig(uc) == (ULONG_PTR)pKiUserEmulationDispatcher ||
+             (signal == SIGUSR2 && PC_sig(uc) != before_pc)) custom = TRUE;
+    if (custom) darwin_enter_windows_abi();
+}
+#endif
+
 /**********************************************************************
  *		signal_init_process
  */
@@ -1696,24 +1769,60 @@ void signal_init_process( TEB *teb )
     sig_act.sa_mask = server_block_set;
     sig_act.sa_flags = SA_SIGINFO | SA_RESTART | SA_ONSTACK;
 
+#if defined(__APPLE__) && defined(__WINE_DARWIN_CUSTOM_X18)
+    sig_act.sa_sigaction = darwin_signal_handler;
+#else
     sig_act.sa_sigaction = int_handler;
+#endif
     if (sigaction( SIGINT, &sig_act, NULL ) == -1) goto error;
+#if defined(__APPLE__) && defined(__WINE_DARWIN_CUSTOM_X18)
+    sig_act.sa_sigaction = darwin_signal_handler;
+#else
     sig_act.sa_sigaction = fpe_handler;
+#endif
     if (sigaction( SIGFPE, &sig_act, NULL ) == -1) goto error;
+#if defined(__APPLE__) && defined(__WINE_DARWIN_CUSTOM_X18)
+    sig_act.sa_sigaction = darwin_signal_handler;
+#else
     sig_act.sa_sigaction = abrt_handler;
+#endif
     if (sigaction( SIGABRT, &sig_act, NULL ) == -1) goto error;
+#if defined(__APPLE__) && defined(__WINE_DARWIN_CUSTOM_X18)
+    sig_act.sa_sigaction = darwin_signal_handler;
+#else
     sig_act.sa_sigaction = quit_handler;
+#endif
     if (sigaction( SIGQUIT, &sig_act, NULL ) == -1) goto error;
+#if defined(__APPLE__) && defined(__WINE_DARWIN_CUSTOM_X18)
+    sig_act.sa_sigaction = darwin_signal_handler;
+#else
     sig_act.sa_sigaction = usr1_handler;
+#endif
     if (sigaction( SIGUSR1, &sig_act, NULL ) == -1) goto error;
+#if defined(__APPLE__) && defined(__WINE_DARWIN_CUSTOM_X18)
+    sig_act.sa_sigaction = darwin_signal_handler;
+#else
     sig_act.sa_sigaction = usr2_handler;
+#endif
     if (sigaction( SIGUSR2, &sig_act, NULL ) == -1) goto error;
+#if defined(__APPLE__) && defined(__WINE_DARWIN_CUSTOM_X18)
+    sig_act.sa_sigaction = darwin_signal_handler;
+#else
     sig_act.sa_sigaction = trap_handler;
+#endif
     if (sigaction( SIGTRAP, &sig_act, NULL ) == -1) goto error;
+#if defined(__APPLE__) && defined(__WINE_DARWIN_CUSTOM_X18)
+    sig_act.sa_sigaction = darwin_signal_handler;
+#else
     sig_act.sa_sigaction = segv_handler;
+#endif
     if (sigaction( SIGBUS, &sig_act, NULL ) == -1) goto error;
     if (sigaction( SIGSEGV, &sig_act, NULL ) == -1) goto error;
+#if defined(__APPLE__) && defined(__WINE_DARWIN_CUSTOM_X18)
+    sig_act.sa_sigaction = darwin_signal_handler;
+#else
     sig_act.sa_sigaction = ill_handler;
+#endif
     if (sigaction( SIGILL, &sig_act, NULL ) == -1) goto error;
     return;
 
@@ -1728,7 +1837,7 @@ void signal_init_process( TEB *teb )
  */
 void syscall_dispatcher_return_slowpath(void)
 {
-#ifdef __APPLE__
+#if defined(__APPLE__) && !defined(__WINE_DARWIN_CUSTOM_X18)
     os_set_custom_x18_abi_enabled( false );
 #endif
     raise( SIGUSR2 );
@@ -1845,11 +1954,12 @@ __ASM_GLOBAL_FUNC( signal_start_thread,
  */
 __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
                    "hint 34\n\t" /* bti c */
-                   "ldr x10, [x18, #0x378]\n\t" /* thread_data->syscall_frame */
-                   "stp x18, x19, [x10, #0x90]\n\t"
+                   __ASM_RELOAD_NATIVE_TEB_FOR_SYSCALL
+                   "ldr x10, [" __WINE_ARM64_TEB_REGISTER_ASM ", #0x378]\n\t" /* thread_data->syscall_frame */
+                   __ASM_SAVE_WINDOWS_X18_X19
                    "stp x20, x21, [x10, #0xa0]\n\t"
                    "stp x22, x23, [x10, #0xb0]\n\t"
-                   "stp x24, x25, [x10, #0xc0]\n\t"
+                   __ASM_SAVE_SYSCALL_CALLER_X24_X25
                    "stp x26, x27, [x10, #0xd0]\n\t"
                    "stp x28, x29, [x10, #0xe0]\n\t"
                    "mov x11, sp\n\t"
@@ -1895,9 +2005,11 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
                    __ASM_CFI(".cfi_offset 28, -0x68\n\t")
                    __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_kernel_stack") ":\n\t"
                    "mov x22, sp\n\t"
+#if !defined(__APPLE__) || !defined(__WINE_DARWIN_CUSTOM_X18)
                    "mov x24, x18\n\t"
+#endif
                    __ASM_CFI_CFA_IS_AT2(x22, 0x98, 0x02) /* frame->syscall_cfa */
-#ifdef __APPLE__
+#if defined(__APPLE__) && !defined(__WINE_DARWIN_CUSTOM_X18)
                    "stp x0, x1, [sp, #-0x50]!\n\t"
                    "stp x2, x3, [sp, #0x10]\n\t"
                    "stp x4, x5, [sp, #0x20]\n\t"
@@ -1937,7 +2049,7 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
                    "mov sp, x22\n"
                    __ASM_CFI_CFA_IS_AT2(sp, 0x98, 0x02) /* frame->syscall_cfa */
                    __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_return") ":\n\t"
-#ifdef __APPLE__
+#if defined(__APPLE__) && !defined(__WINE_DARWIN_CUSTOM_X18)
                    "mov x21, x0\n\t"
                    "mov x0, #1\n\t"
                    "bl " __ASM_NAME("os_set_custom_x18_abi_enabled") "\n\t"
@@ -1946,14 +2058,15 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
                    "ldr w16, [sp, #0x10c]\n\t"  /* frame->restore_flags */
                    "tbz x16, #16, 1f\n\t"       /* RESTORE_FLAGS_EMULATION */
                    "bl " __ASM_NAME("syscall_dispatcher_return_slowpath") "\n"
-                   "1:\ttbz x16, #1, 2f\n"      /* CONTEXT_INTEGER */
+                   "1:\ttbz x16, #1, " __ASM_DARWIN_CONTEXT_RETURN_TARGET "\n" /* CONTEXT_INTEGER */
                    "ldp x12, x13, [sp, #0x80]\n\t" /* frame->x[16..17] */
                    "ldp x14, x15, [sp, #0xf8]\n\t" /* frame->sp, frame->pc */
                    "cmp x12, x15\n\t"              /* frame->x16 == frame->pc? */
                    "ccmp x13, x14, #0, eq\n\t"     /* frame->x17 == frame->sp? */
                    "beq 1f\n\t"                    /* take slowpath if unequal */
                    "bl " __ASM_NAME("syscall_dispatcher_return_slowpath") "\n"
-                   "1:\tldp x0, x1, [sp, #0x00]\n\t"
+                   __ASM_DARWIN_ENTER_WINDOWS_RETURN
+                   "ldp x0, x1, [sp, #0x00]\n\t"
                    "ldp x2, x3, [sp, #0x10]\n\t"
                    "ldp x4, x5, [sp, #0x20]\n\t"
                    "ldp x6, x7, [sp, #0x30]\n\t"
@@ -2027,7 +2140,11 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
                    "b " __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_return") )
 
 __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher_return,
+#if defined(__APPLE__) && defined(__WINE_DARWIN_CUSTOM_X18)
+                   "ldr w11, [" __WINE_ARM64_TEB_REGISTER_ASM ", #0x380]\n\t" /* thread_data->syscall_trace */
+#else
                    "ldr w11, [x1, #0x380]\n\t" /* thread_data->syscall_trace */
+#endif
                    "cbnz x11, " __ASM_LOCAL_LABEL("trace_syscall_ret") "\n\t"
                    "b " __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_return") )
 
@@ -2037,11 +2154,12 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher_return,
  */
 __ASM_GLOBAL_FUNC( __wine_unix_call_dispatcher,
                    "hint 34\n\t" /* bti c */
-                   "ldr x10, [x18, #0x378]\n\t" /* thread_data->syscall_frame */
-                   "stp x18, x19, [x10, #0x90]\n\t"
+                   __ASM_RELOAD_NATIVE_TEB_FOR_UNIX
+                   "ldr x10, [" __WINE_ARM64_TEB_REGISTER_ASM ", #0x378]\n\t" /* thread_data->syscall_frame */
+                   __ASM_SAVE_WINDOWS_X18_X19
                    "stp x20, x21, [x10, #0xa0]\n\t"
                    "stp x22, x23, [x10, #0xb0]\n\t"
-                   "stp x24, x25, [x10, #0xc0]\n\t"
+                   __ASM_SAVE_UNIX_CALLER_X24_X25
                    "stp x26, x27, [x10, #0xd0]\n\t"
                    "stp x28, x29, [x10, #0xe0]\n\t"
                    "stp q8,  q9,  [x10, #0x1b0]\n\t"
@@ -2073,7 +2191,7 @@ __ASM_GLOBAL_FUNC( __wine_unix_call_dispatcher,
                    __ASM_CFI_CFA_IS_AT2(x19, 0x98, 0x02) /* frame->syscall_cfa */
                    "ldr x16, [x0, x1, lsl 3]\n\t"
                    "mov x0, x2\n\t"             /* args */
-#ifdef __APPLE__
+#if defined(__APPLE__) && !defined(__WINE_DARWIN_CUSTOM_X18)
                    "mov x20, x0\n\t"
                    "mov x21, x16\n\t"
                    "mov x0, xzr\n\t"
@@ -2085,14 +2203,21 @@ __ASM_GLOBAL_FUNC( __wine_unix_call_dispatcher,
                    "ldr w16, [sp, #0x10c]\n\t"  /* frame->restore_flags */
                    "cbnz w16, " __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_return") "\n\t"
                    __ASM_CFI_CFA_IS_AT2(sp, 0x98, 0x02) /* frame->syscall_cfa */
-#ifdef __APPLE__
+#if defined(__APPLE__) && !defined(__WINE_DARWIN_CUSTOM_X18)
                    "mov x20, x0\n\t"
                    "mov x0, #1\n\t"
                    "bl " __ASM_NAME("os_set_custom_x18_abi_enabled") "\n\t"
                    "mov x0,  x20\n\t"
                    "ldp x20, x21, [sp, #0xa0]\n\t"
 #endif
-                   "ldp x18, x19, [sp, #0x90]\n\t"
+#if defined(__APPLE__) && defined(__WINE_DARWIN_CUSTOM_X18)
+                   __ASM_CFI_CFA_IS_AT2(x19, 0x98, 0x02)
+                   "stp x0, x30, [sp, #-16]!\n\t"
+                   "bl " __ASM_NAME("darwin_enter_windows_abi") "\n\t"
+                   "ldp x0, x30, [sp], #16\n\t"
+                   __ASM_CFI_CFA_IS_AT2(sp, 0x98, 0x02)
+#endif
+                   __ASM_RESTORE_UNIX_TEB_HANDOFF
                    "ldp x16, x17, [sp, #0xf8]\n\t"
                    /* switch to user stack */
                    "mov sp, x16\n\t"

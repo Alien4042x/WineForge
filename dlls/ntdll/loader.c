@@ -29,13 +29,11 @@
 #include "winioctl.h"
 #include "winternl.h"
 #include "delayloadhandler.h"
-#include "wfdxcompat_loader.h"
 
 #include "wine/exception.h"
 #include "wine/debug.h"
 #include "wine/list.h"
 #include "ntdll_misc.h"
-#include "pe_patches.h"
 #include "steam_bridge.h"
 #include "ddk/ntddk.h"
 #include "ddk/wdm.h"
@@ -1080,6 +1078,51 @@ static int find_name_in_exports( HMODULE module, const IMAGE_EXPORT_DIRECTORY *e
 }
 
 
+#ifdef __arm64ec__
+/* WineForge-Internal: arm64/wfdxcompat. Use Wine forwarders for named
+ * imports and GetProcAddress. The companions statically import the real
+ * Apple exports. Never redirect a private import back to its own provider. */
+static const char *wfdx_forward( const struct import_context *context, const char *name )
+{
+    struct resolve_graphics_runtime_module_params params = { .machine = IMAGE_FILE_MACHINE_ARM64EC };
+    BOOL match;
+    const WCHAR *importer = context->importer->ldr.BaseDllName.Buffer;
+    WINE_MODREF *wm;
+    unsigned int slot;
+
+    if (context->fwd_depth || name[0] != 'D' || !__wine_unixlib_handle) return NULL;
+    if (!strcmp( name, "D3D11CreateDevice" )) slot = 0;
+    else if (!strcmp( name, "D3D11CreateDeviceAndSwapChain" )) slot = 1;
+    else if (!strcmp( name, "DXGID3D10CreateDevice" )) slot = 2;
+    else if (!strcmp( name, "D3D12CreateDevice" )) slot = 3;
+    else if (!strcmp( name, "D3D12GetInterface" )) slot = 4;
+    else return NULL;
+    if (!importer || !wcsicmp( importer, L"wfdx-launchers-v1.dll" ) ||
+        !wcsicmp( importer, L"wfdx-d3d12.dll" )) return NULL;
+    if (!(wm = get_modref( context->module ))) return NULL;
+    params.name = slot < 2 ? L"d3d11.dll" : slot == 2 ? L"dxgi.dll" : L"d3d12.dll";
+    /* alloc_module drops the four-character NT prefix and does not
+     * count the trailing NUL in FullDllName.Length. */
+    if (WINE_UNIX_CALL( unix_resolve_graphics_runtime_module, &params ) != STATUS_BUFFER_TOO_SMALL ||
+        !params.wfdx || params.required_size != wm->ldr.FullDllName.Length + 5 * sizeof(WCHAR)) return NULL;
+    params.path_size = params.required_size;
+    if (!(params.path = RtlAllocateHeap( GetProcessHeap(), 0, params.path_size ))) return NULL;
+    match = !WINE_UNIX_CALL( unix_resolve_graphics_runtime_module, &params ) &&
+            !wcscmp( params.path + 4, wm->ldr.FullDllName.Buffer );
+    RtlFreeHeap( GetProcessHeap(), 0, params.path );
+    if (!match) return NULL;
+    if (params.wfdx == 12)
+        return slot == 3 ? "wfdx-d3d12.wfdx_D3D12CreateDevice" : "wfdx-d3d12.wfdx_D3D12GetInterface";
+    if (slot == 2)
+        return params.wfdx == 7 ? "wfdx-launchers-v1.arm_DXGID3D10CreateDevice" : NULL;
+    if (params.wfdx == 9)
+        return slot ? "wfdx-launchers-v1.service_swapchain" : "wfdx-launchers-v1.service_device";
+    return slot ? "wfdx-launchers-v1.launcher_swapchain" : "wfdx-launchers-v1.launcher_device";
+}
+
+#include "truevsync.h"
+#endif
+
 /*************************************************************************
  *		find_named_export
  *
@@ -1091,14 +1134,23 @@ static NTSTATUS find_named_export( const struct import_context *context, const c
 {
     const WORD *ordinals = get_rva( context->module, context->exports->AddressOfNameOrdinals );
     const DWORD *names = get_rva( context->module, context->exports->AddressOfNames );
-    void *wfdx_proc;
     int ordinal;
 
-    if ((wfdx_proc = wfdx_launcher_get_import( context->module, name )))
+#ifdef __arm64ec__
+    const char *forward;
+    if ((forward = wfdx_forward( context, name )))
     {
-        *proc = (FARPROC)wfdx_proc;
-        return STATUS_SUCCESS;
+        struct import_context target = *context;
+        /* Dynamic requests have the exporting DLL as importer. Keep the
+         * helper alive with the process, avoiding a backend->helper cycle. */
+        if (context->dynamic) target.importer = get_modref( NtCurrentTeb()->Peb->ImageBaseAddress );
+        if (!target.importer) return STATUS_DLL_NOT_FOUND;
+        TRACE( "WFDX %s -> %s\n", name, forward );
+        return find_forwarded_export( &target, forward, proc );
     }
+    /* WineForge-Internal: truevsync. */
+    if (hedera_present_export( context, name, proc )) return STATUS_SUCCESS;
+#endif
 
     /* first check the hint */
     if (hint >= 0 && hint < context->exports->NumberOfNames)
@@ -1324,18 +1376,6 @@ static BOOL is_dll_native_subsystem( LDR_DATA_TABLE_ENTRY *mod, const IMAGE_NT_H
     return TRUE;
 }
 
-static void set_thread_tls_block( TEB *teb, void **pointers )
-{
-    teb->ThreadLocalStoragePointer = pointers;
-#ifdef __x86_64__
-    /* WINEFORGE_INTERNAL: macOS-x86_64-gs-shadow-tls
-     * macOS x86_64 keeps Windows TEB fields in a pthread-owned GS shadow
-     * recorded by signal_x86_64.c. See the Rockstar patch README for removal. */
-    if (teb->Instrumentation[0])
-        ((TEB *)teb->Instrumentation[0])->ThreadLocalStoragePointer = pointers;
-#endif
-}
-
 /*************************************************************************
  *		alloc_tls_slot
  *
@@ -1406,7 +1446,7 @@ static BOOL alloc_tls_slot( LDR_DATA_TABLE_ENTRY *mod )
 
             if (!new) return FALSE;
             if (old) memcpy( new, old, old_module_count * sizeof(*new) );
-            set_thread_tls_block( teb, new );
+            teb->ThreadLocalStoragePointer = new;
             TRACE( "thread %04lx tls block %p -> %p\n", HandleToULong(teb->ClientId.UniqueThread), old, new );
             /* FIXME: can't free old block here, should be freed at thread exit */
         }
@@ -1651,7 +1691,7 @@ static NTSTATUS alloc_thread_tls(void)
 
         TRACE( "slot %u: %u/%lu bytes at %p\n", i, size, dir->SizeOfZeroFill, pointers[i] );
     }
-    set_thread_tls_block( NtCurrentTeb(), pointers );
+    NtCurrentTeb()->ThreadLocalStoragePointer = pointers;
     return STATUS_SUCCESS;
 }
 
@@ -1812,7 +1852,6 @@ static NTSTATUS process_attach( LDR_DDAG_NODE *node, LPVOID lpReserved )
     /* Call DLL entry point */
     if (status == STATUS_SUCCESS)
     {
-        wfdx_launcher_fixup_imports( wm->ldr.DllBase );
         call_ldr_notifications( LDR_DLL_NOTIFICATION_REASON_LOADED, &wm->ldr );
         status = MODULE_InitDLL( wm, DLL_PROCESS_ATTACH, lpReserved );
         if (status == STATUS_SUCCESS)
@@ -1833,9 +1872,6 @@ static NTSTATUS process_attach( LDR_DDAG_NODE *node, LPVOID lpReserved )
     if (wm->ldr.ActivationContext) RtlDeactivateActivationContext( 0, cookie );
     /* Remove recursion flag */
     wm->ldr.Flags &= ~LDR_LOAD_IN_PROGRESS;
-
-    if (status == STATUS_SUCCESS && !wcsicmp( wm->ldr.BaseDllName.Buffer, L"d3d11.dll" ))
-        wfdx_launcher_activate( wm->ldr.DllBase );
 
     TRACE("(%s,%p) - END\n", debugstr_w(wm->ldr.BaseDllName.Buffer), lpReserved );
     return status;
@@ -2084,7 +2120,6 @@ NTSTATUS WINAPI LdrUnlockLoaderLock( ULONG flags, ULONG_PTR magic )
 NTSTATUS WINAPI LdrGetProcedureAddress(HMODULE module, const ANSI_STRING *name,
                                        ULONG ord, PVOID *address)
 {
-    void *wfdx_proc;
     NTSTATUS ret = STATUS_PROCEDURE_NOT_FOUND;
     struct import_context context = { .module = module, .dynamic = TRUE };
 
@@ -2092,11 +2127,6 @@ NTSTATUS WINAPI LdrGetProcedureAddress(HMODULE module, const ANSI_STRING *name,
 
     /* check if the module itself is invalid to return the proper error */
     if (!(context.importer = get_modref( module ))) ret = STATUS_DLL_NOT_FOUND;
-    else if ((wfdx_proc = wfdx_launcher_get_proc( module, name )))
-    {
-        *address = wfdx_proc;
-        ret = STATUS_SUCCESS;
-    }
     else if ((context.exports = RtlImageDirectoryEntryToData( module, TRUE, IMAGE_DIRECTORY_ENTRY_EXPORT,
                                                               &context.exp_size )))
     {
@@ -2276,6 +2306,76 @@ done:
 }
 
 
+#ifdef __i386__
+/* WineForge-Internal: launcher-compat/ubisoft-cef135-command-line-gate-v1. */
+static BOOL wineforge_path_has_suffix( const UNICODE_STRING *path, const WCHAR *suffix,
+                                      SIZE_T suffix_length )
+{
+    SIZE_T length = path->Length / sizeof(WCHAR);
+
+    return path->Buffer && length >= suffix_length &&
+           !wcsnicmp( path->Buffer + length - suffix_length, suffix, suffix_length );
+}
+
+static void wineforge_patch_ubisoft_cef( WINE_MODREF *wm, const IMAGE_NT_HEADERS *nt, BOOL is_builtin )
+{
+    static const WCHAR upc_suffix[] = L"\\Program Files (x86)\\Ubisoft\\Ubisoft Game Launcher\\upc.exe";
+    static const WCHAR webcore_suffix[] = L"\\Program Files (x86)\\Ubisoft\\Ubisoft Game Launcher\\UplayWebCore.exe";
+    static const WCHAR module_suffix[] = L"\\Program Files (x86)\\Ubisoft\\Ubisoft Game Launcher\\libcef.dll";
+    static const BYTE before[] = {0x8b, 0x47, 0x34, 0x89, 0x46, 0x34, 0x8b, 0x47, 0x38, 0x89, 0x46, 0x38};
+    static const BYTE after[] = {0x8b, 0x47, 0x34, 0x89, 0x46, 0x34, 0x31, 0xc0, 0x90, 0x89, 0x46, 0x38};
+    const RTL_USER_PROCESS_PARAMETERS *params = NtCurrentTeb()->Peb->ProcessParameters;
+    void *protect_base;
+    SIZE_T protect_size;
+    ULONG old_prot, unused;
+    NTSTATUS status;
+    BYTE *target;
+
+    if (is_builtin || !params ||
+        !(wineforge_path_has_suffix( &params->ImagePathName, upc_suffix, ARRAY_SIZE(upc_suffix) - 1 ) ||
+          wineforge_path_has_suffix( &params->ImagePathName, webcore_suffix, ARRAY_SIZE(webcore_suffix) - 1 )) ||
+        !wineforge_path_has_suffix( &wm->ldr.FullDllName, module_suffix, ARRAY_SIZE(module_suffix) - 1 )) return;
+
+    /* Exact CEF 135 image from Ubisoft Connect; reject other versions and PE32+ modules. */
+    if (nt->FileHeader.Machine != IMAGE_FILE_MACHINE_I386 ||
+        nt->FileHeader.TimeDateStamp != 0x67f4497d ||
+        nt->OptionalHeader.SizeOfImage != 0x0bc62000 ||
+        wm->ldr.SizeOfImage < 0x11e92d + sizeof(before)) return;
+
+    target = (BYTE *)wm->ldr.DllBase + 0x11e92d;
+    if (!memcmp( target, after, sizeof(after) )) return;
+    if (memcmp( target, before, sizeof(before) ))
+    {
+        WARN( "Ubisoft CEF 135 bytes differ at %p; patch skipped\n", target );
+        return;
+    }
+
+    protect_base = target;
+    protect_size = sizeof(before);
+    if ((status = NtProtectVirtualMemory( NtCurrentProcess(), &protect_base, &protect_size,
+                                          PAGE_EXECUTE_READWRITE, &old_prot )))
+    {
+        WARN( "Ubisoft CEF 135 protection failed: %#lx\n", status );
+        return;
+    }
+
+    memcpy( target, after, sizeof(after) );
+    if ((status = NtFlushInstructionCache( NtCurrentProcess(), target, sizeof(after) )))
+    {
+        WARN( "Ubisoft CEF 135 instruction flush failed: %#lx\n", status );
+        memcpy( target, before, sizeof(before) );
+        NtFlushInstructionCache( NtCurrentProcess(), target, sizeof(before) );
+    }
+
+    protect_base = target;
+    protect_size = sizeof(before);
+    if (NtProtectVirtualMemory( NtCurrentProcess(), &protect_base, &protect_size, old_prot, &unused ))
+        ERR( "Ubisoft CEF 135 could not restore page protection\n" );
+    else if (!status)
+        TRACE_(loaddll)( "WineForge patched Ubisoft CEF 135 at %p\n", target );
+}
+#endif
+
 /*************************************************************************
  *		build_module
  *
@@ -2362,20 +2462,12 @@ static NTSTATUS build_module( LPCWSTR load_path, const UNICODE_STRING *nt_name, 
         if ((wm->ldr.Flags & LDR_IMAGE_IS_DLL) && TRACE_ON(snoop)) SNOOP_SetupDLL( *module );
     }
 
+#ifdef __i386__
+    wineforge_patch_ubisoft_cef( wm, nt, is_builtin );
+#endif
+
     TRACE_(loaddll)( "Loaded %s at %p: %s\n", debugstr_w(wm->ldr.FullDllName.Buffer), *module,
                      is_builtin ? "builtin" : "native" );
-
-    wineforge_apply_pe_patches( wm->ldr.BaseDllName.Buffer, wm->ldr.FullDllName.Buffer,
-                                wm->ldr.DllBase, wm->ldr.SizeOfImage, is_builtin );
-
-#if defined(__x86_64__)
-    /* CW HACK 22434 */
-    if (!is_builtin)
-    {
-        struct pe_module_loaded_params params = { *module, (char *)*module + map_size };
-        WINE_UNIX_CALL( unix_pe_module_loaded, &params );
-    }
-#endif
 
     wm->ldr.LoadCount = 1;
     *pwm = wm;
@@ -3176,26 +3268,6 @@ static NTSTATUS get_env_var( const WCHAR *name, SIZE_T extra, UNICODE_STRING *re
     }
 }
 
-#ifdef _WIN64
-/* WineForge-Internal: wfdxcompat-runtime-loader-v1. */
-static NTSTATUS open_wfdxcompat_runtime_alias( const WCHAR *name, UNICODE_STRING *nt_name,
-                                               WINE_MODREF **pwm, HANDLE *mapping,
-                                               SECTION_IMAGE_INFORMATION *image_info,
-                                               struct file_id *id )
-{
-    NTSTATUS status;
-
-    if ((status = wfdxcompat_get_runtime_alias( name, nt_name ))) return status;
-    status = open_dll_file( nt_name, pwm, mapping, image_info, id );
-    if (status == STATUS_DLL_NOT_FOUND)
-    {
-        RtlFreeUnicodeString( nt_name );
-        nt_name->Buffer = NULL;
-    }
-    return status;
-}
-#endif
-
 
 /***********************************************************************
  *	find_builtin_without_file
@@ -3322,6 +3394,85 @@ done:
     return status;
 }
 
+#ifdef __arm64ec__
+/* Hedera: Steam expects a Windows path for the game's DXGI module.
+ * Keep the client and WebHelper on their original loader paths. */
+static BOOL use_system_dxgi_name(void)
+{
+    static const WCHAR option[] = L"HEDERA_DXGI_SYSTEM_PATH";
+    const RTL_USER_PROCESS_PARAMETERS *params = NtCurrentTeb()->Peb->ProcessParameters;
+    const WCHAR *image = params ? params->ImagePathName.Buffer : NULL;
+    const WCHAR *base = image ? wcsrchr( image, '\\' ) : NULL;
+    WCHAR value[MAX_PATH];
+    NTSTATUS status;
+    SIZE_T len;
+
+    if (!base || !base[1]) return FALSE;
+    base++;
+    if (!wcsicmp( base, L"steam.exe" ) || !wcsicmp( base, L"steamwebhelper.exe" )) return FALSE;
+    status = RtlQueryEnvironmentVariable( NULL, option, ARRAY_SIZE(option) - 1, value, ARRAY_SIZE(value), &len );
+    if (status == STATUS_VARIABLE_NOT_FOUND)
+        return !wcsicmp( base, L"KingdomCome.exe" ) && find_basename_module( L"gameoverlayrenderer64.dll" );
+    return !status && len == wcslen( base ) && !wcsnicmp( base, value, len );
+}
+#endif
+
+/* WineForge-Internal: arm64/dxmt-pe-import-alias-v2.
+ * Route ARM64EC and PE32 imports to the matching selected backend set.
+ * The native resolver owns package membership and paths. */
+#if defined(__arm64ec__) || defined(__i386__)
+static NTSTATUS open_graphics_runtime_alias( const WCHAR *name, UNICODE_STRING *nt_name,
+                                         WINE_MODREF **pwm, HANDLE *mapping,
+                                         SECTION_IMAGE_INFORMATION *image_info, struct file_id *id )
+{
+    struct resolve_graphics_runtime_module_params params = { .name = name,
+#ifdef __i386__
+                                                              .machine = IMAGE_FILE_MACHINE_I386 };
+#else
+                                                              .machine = IMAGE_FILE_MACHINE_ARM64EC };
+#endif
+    NTSTATUS status;
+
+    status = WINE_UNIX_CALL( unix_resolve_graphics_runtime_module, &params );
+    if (status != STATUS_BUFFER_TOO_SMALL) return status;
+    if (params.required_size < sizeof(WCHAR) || params.required_size > 0xffff)
+        return STATUS_NAME_TOO_LONG;
+    if (!(nt_name->Buffer = RtlAllocateHeap( GetProcessHeap(), 0, params.required_size )))
+        return STATUS_NO_MEMORY;
+    params.path = nt_name->Buffer;
+    params.path_size = params.required_size;
+    if ((status = WINE_UNIX_CALL( unix_resolve_graphics_runtime_module, &params )))
+    {
+        RtlFreeHeap( GetProcessHeap(), 0, nt_name->Buffer );
+        nt_name->Buffer = NULL;
+        return status;
+    }
+    nt_name->Length = params.required_size - sizeof(WCHAR);
+    nt_name->MaximumLength = params.required_size;
+    status = open_dll_file( nt_name, pwm, mapping, image_info, id );
+#ifdef __arm64ec__
+    /* Keep the external section and file ID. Only the guest-visible name
+     * changes. WFDX matches its provider by the original full path. */
+    if (!status && !*pwm && !params.wfdx && !wcsicmp( name, L"dxgi.dll" ) && use_system_dxgi_name())
+    {
+        static const WCHAR path[] = L"\\??\\C:\\windows\\system32\\dxgi.dll";
+
+        if (nt_name->MaximumLength >= sizeof(path))
+        {
+            memcpy( nt_name->Buffer, path, sizeof(path) );
+            nt_name->Length = sizeof(path) - sizeof(WCHAR);
+        }
+    }
+#endif
+    if (status == STATUS_DLL_NOT_FOUND)
+    {
+        RtlFreeUnicodeString( nt_name );
+        nt_name->Buffer = NULL;
+    }
+    return status;
+}
+#endif
+
 /***********************************************************************
  *	find_dll_file
  *
@@ -3371,10 +3522,10 @@ static NTSTATUS find_dll_file( const WCHAR *load_path, const WCHAR *libname, UNI
     /* Win 7/2008R2 and up seem to re-enable WoW64 FS redirection when loading libraries */
     RtlWow64EnableFsRedirectionEx( 0, &wow64_old_value );
 
-#ifdef _WIN64
+#if defined(__arm64ec__) || defined(__i386__)
     if (!contains_path( libname ) &&
-        (status = open_wfdxcompat_runtime_alias( libname, nt_name, pwm, mapping,
-                                                 image_info, id )) != STATUS_DLL_NOT_FOUND)
+        (status = open_graphics_runtime_alias( libname, nt_name, pwm, mapping,
+                                           image_info, id )) != STATUS_DLL_NOT_FOUND)
         goto done;
 #endif
 
@@ -3481,14 +3632,6 @@ NTSTATUS WINAPI __wine_ctrl_routine( void *arg )
 {
     DWORD ret = pCtrlRoutine ? pCtrlRoutine( arg ) : 0;
     RtlExitUserThread( ret );
-}
-
-/*
- * CW HACK 22435: Needed by D3DMetal PE DLLs
- */
-NTSTATUS WINAPI __wine_unix_call_exported( unixlib_handle_t handle, unsigned int code, void *args )
-{
-    return __wine_unix_call( handle, code, args );
 }
 
 
@@ -4069,7 +4212,7 @@ void WINAPI LdrShutdownThread(void)
     RtlAcquirePebLock();
     if ((pointers = NtCurrentTeb()->ThreadLocalStoragePointer))
     {
-        set_thread_tls_block( NtCurrentTeb(), NULL );
+        NtCurrentTeb()->ThreadLocalStoragePointer = NULL;
         for (i = 0; i < tls_module_count; i++) RtlFreeHeap( GetProcessHeap(), 0, pointers[i] );
         RtlFreeHeap( GetProcessHeap(), 0, pointers );
     }
@@ -4354,6 +4497,20 @@ static void open_known_dll_ntdir(void)
 
 #ifdef __arm64ec__
 
+/* arm64ec/refresh-bootstrap-dependency-helpers-v1. */
+static void update_arm64ec_dependency_load_configs( LIST_ENTRY *first )
+{
+    LIST_ENTRY *entry, *mark = &ldr.InLoadOrderModuleList;
+
+    /* CPU-provider imports can load ARM64X dependencies before ProcessInit
+     * publishes the emulator helpers. Refresh only that newly loaded range. */
+    for (entry = first; entry != mark; entry = entry->Flink)
+    {
+        LDR_DATA_TABLE_ENTRY *module = CONTAINING_RECORD( entry, LDR_DATA_TABLE_ENTRY, InLoadOrderLinks );
+        update_load_config( module->DllBase );
+    }
+}
+
 static void load_arm64ec_module(void)
 {
     ULONG buffer[16];
@@ -4364,9 +4521,20 @@ static void load_arm64ec_module(void)
     WINE_MODREF *wm;
     NTSTATUS status;
     HANDLE key;
+    LIST_ENTRY *previous_tail = ldr.InLoadOrderModuleList.Blink;
+    struct arm64ec_provider_params provider = {0};
+    const WCHAR *selected = module;
 
+    /* WineForge-Internal: arm64/optional-apple-x64. Never persist a per-process
+     * selection in the prefix. Keep Wine's normal registry path by default. */
+    if ((status = WINE_UNIX_CALL( unix_arm64ec_provider, &provider )))
+    {
+        ERR( "x64 provider selection failed, status %lx\n", status );
+        NtTerminateProcess( GetCurrentProcess(), status );
+    }
     InitializeObjectAttributes( &attr, &nameW, OBJ_CASE_INSENSITIVE, 0, NULL );
-    if (!NtOpenKey( &key, KEY_READ | KEY_WOW64_64KEY, &attr ))
+    if (provider.path[0]) selected = provider.path;
+    else if (!NtOpenKey( &key, KEY_READ | KEY_WOW64_64KEY, &attr ))
     {
         UNICODE_STRING valueW = RTL_CONSTANT_STRING( L"" );
         ULONG dirlen = wcslen( L"C:\\windows\\system32\\" );
@@ -4380,12 +4548,13 @@ static void load_arm64ec_module(void)
         NtClose( key );
     }
 
-    if ((status = load_dll( NULL, module, 0, &wm, FALSE )) ||
+    if ((status = load_dll( NULL, selected, 0, &wm, FALSE )) ||
         (status = arm64ec_process_init( wm->ldr.DllBase )))
     {
-        ERR( "could not load %s, status %lx\n", debugstr_w(module), status );
+        ERR( "could not load %s, status %lx\n", debugstr_w(selected), status );
         NtTerminateProcess( GetCurrentProcess(), status );
     }
+    update_arm64ec_dependency_load_configs( previous_tail->Flink );
 }
 
 #endif

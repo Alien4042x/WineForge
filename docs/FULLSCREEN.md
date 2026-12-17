@@ -1,9 +1,7 @@
 # Native macOS fullscreen
 
-WineForge's native fullscreen integration requires both:
-
-- macOS 27 Golden Gate or later at runtime.
-- A Wine build made with the macOS 27 SDK or later.
+Hedera’s native fullscreen integration requires macOS 27 or later and a Wine
+build made with the macOS 27 SDK or later.
 
 The SDK guard and runtime version check are implemented in
 [`macdrv_cocoa_fullscreen_available()`](../dlls/winemac.drv/cocoa_fullscreen.m).
@@ -31,12 +29,4 @@ through native fullscreen transitions.
 This behavior is implemented in `winemac.drv` and follows the window state. It
 does not change the selected graphics backend or enable Game Mode.
 
-## Validation scope
-
-The retained Wine 11.20 reference passed focused fullscreen lifecycle,
-presentation-policy, cursor and unavailable-API controls. Game observations
-apply to their recorded runtime combinations. They do not establish runtime
-acceptance for other runtime combinations or every game.
-
-The fallback was checked with the new API path disabled. An older macOS system
-has not been used for a runtime test.
+[TrueVsync](TRUEVSYNC.md) · [Hedera](../README.md)

@@ -55,11 +55,11 @@ bool retina_enabled = false;
 bool enable_app_nap = false;
 
 pthread_key_t macdrv_thread_data_key = 0;
+/* WineForge-Internal: hedera-metal-v1. */
+extern NTSTATUS hedera_attach(UINT64);
+
 UINT64 app_icon_callback = 0;
 UINT64 app_quit_request_callback = 0;
-UINT64 regcreateopenkeyexa_callback = 0;
-UINT64 regqueryvalueexa_callback = 0;
-UINT64 regsetvalueexa_callback = 0;
 
 CFDictionaryRef localized_strings;
 
@@ -423,13 +423,12 @@ static NTSTATUS macdrv_init(void *arg)
 
     app_icon_callback = params->app_icon_callback;
     app_quit_request_callback = params->app_quit_request_callback;
-    regcreateopenkeyexa_callback = params->regcreateopenkeyexa_callback;
-    regqueryvalueexa_callback = params->regqueryvalueexa_callback;
-    regsetvalueexa_callback = params->regsetvalueexa_callback;
 
     status = SessionGetInfo(callerSecuritySession, NULL, &attributes);
     if (status != noErr || !(attributes & sessionHasGraphicAccess))
         return STATUS_UNSUCCESSFUL;
+
+    if (hedera_attach(params->hedera_callback)) return STATUS_DLL_INIT_FAILED;
 
     pthread_key_create( &macdrv_thread_data_key, NULL );
 
@@ -618,18 +617,14 @@ static NTSTATUS wow64_init(void *arg)
         ULONG strings;
         UINT64 app_icon_callback;
         UINT64 app_quit_request_callback;
-        UINT64 regcreateopenkeyexa_callback;
-        UINT64 regqueryvalueexa_callback;
-        UINT64 regsetvalueexa_callback;
+        UINT64 hedera_callback;
     } *params32 = arg;
     struct init_params params;
 
+    params.hedera_callback = params32->hedera_callback;
     params.strings = UlongToPtr(params32->strings);
     params.app_icon_callback = params32->app_icon_callback;
     params.app_quit_request_callback = params32->app_quit_request_callback;
-    params.regcreateopenkeyexa_callback = params32->regcreateopenkeyexa_callback;
-    params.regqueryvalueexa_callback = params32->regqueryvalueexa_callback;
-    params.regsetvalueexa_callback = params32->regsetvalueexa_callback;
     return macdrv_init(&params);
 }
 

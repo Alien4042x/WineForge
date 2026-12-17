@@ -105,6 +105,7 @@ struct dir
     struct list    kernel_object;    /* list of kernel object pointers */
 #if defined(__APPLE__) && !defined(HAVE_SYS_INOTIFY_H)
     struct list    poll_entries;     /* polling fallback snapshot */
+    int            poll_initialized;
 #endif
 };
 
@@ -422,47 +423,39 @@ static struct change_poll_entry *change_poll_add_entry( struct dir *dir, const c
     return entry;
 }
 
-static void change_poll_scan_dir( struct dir *dir, int initial )
+static void change_poll_scan_dir( struct dir *dir )
 {
     struct change_poll_entry *entry, *next;
     struct dirent *de;
     char *path;
     DIR *unix_dir;
-    size_t path_len;
+    int scan_error;
+
+    if (!(path = change_poll_get_path( dir ))) return;
+    unix_dir = opendir( path );
+    free( path );
+    if (!unix_dir) return;
 
     LIST_FOR_EACH_ENTRY( entry, &dir->poll_entries, struct change_poll_entry, entry )
         entry->seen = 0;
 
-    if (!(path = change_poll_get_path( dir ))) return;
-    if (!(unix_dir = opendir( path )))
-    {
-        free( path );
-        return;
-    }
-
-    path_len = strlen( path );
-
-    while ((de = readdir( unix_dir )))
+    for (;;)
     {
         struct stat st;
-        char *full_path;
         unsigned int filter;
 
+        errno = 0;
+        if (!(de = readdir( unix_dir ))) break;
         if (!strcmp( de->d_name, "." ) || !strcmp( de->d_name, ".." )) continue;
-        if (!(full_path = malloc( path_len + strlen( de->d_name ) + 2 ))) continue;
-        snprintf( full_path, path_len + strlen( de->d_name ) + 2, "%s/%s", path, de->d_name );
 
-        if (lstat( full_path, &st ) == -1)
-        {
-            free( full_path );
-            continue;
-        }
-        free( full_path );
+        entry = change_poll_find_entry( dir, de->d_name );
+        if (entry) entry->seen = 1;
+        if (fstatat( dirfd(unix_dir), de->d_name, &st, AT_SYMLINK_NOFOLLOW ) == -1) continue;
 
-        if (!(entry = change_poll_find_entry( dir, de->d_name )))
+        if (!entry)
         {
             entry = change_poll_add_entry( dir, de->d_name, &st );
-            if (!initial && entry)
+            if (entry && dir->poll_initialized)
             {
                 filter = change_poll_name_filter( &st ) | FILE_NOTIFY_CHANGE_CREATION;
                 change_poll_notify( dir, FILE_ACTION_ADDED, filter, de->d_name );
@@ -470,24 +463,25 @@ static void change_poll_scan_dir( struct dir *dir, int initial )
             continue;
         }
 
-        entry->seen = 1;
         filter = change_poll_modified_filter( &entry->st, &st );
-        if (!initial && filter) change_poll_notify( dir, FILE_ACTION_MODIFIED, filter, de->d_name );
+        if (dir->poll_initialized && filter) change_poll_notify( dir, FILE_ACTION_MODIFIED, filter, de->d_name );
         entry->st = st;
     }
 
+    scan_error = errno;
     closedir( unix_dir );
-    free( path );
+    if (scan_error) return;
 
     LIST_FOR_EACH_ENTRY_SAFE( entry, next, &dir->poll_entries, struct change_poll_entry, entry )
     {
         if (entry->seen) continue;
-        if (!initial) change_poll_notify( dir, FILE_ACTION_REMOVED,
-                                          change_poll_name_filter( &entry->st ), entry->name );
+        if (dir->poll_initialized) change_poll_notify( dir, FILE_ACTION_REMOVED,
+                                                       change_poll_name_filter( &entry->st ), entry->name );
         list_remove( &entry->entry );
         free( entry->name );
         free( entry );
     }
+    dir->poll_initialized = 1;
 }
 
 static void change_poll_callback( void *private )
@@ -499,7 +493,7 @@ static void change_poll_callback( void *private )
 
     LIST_FOR_EACH_ENTRY( dir, &change_list, struct dir, entry )
         if (dir->filter)
-            change_poll_scan_dir( dir, 0 );
+            change_poll_scan_dir( dir );
 
     if (!list_empty( &change_list ))
         change_poll_timer = add_timeout_user( CHANGE_POLL_INTERVAL, change_poll_callback, NULL );
@@ -507,10 +501,7 @@ static void change_poll_callback( void *private )
 
 static void change_poll_adjust_changes( struct dir *dir )
 {
-    if (list_empty( &dir->poll_entries ))
-    {
-        change_poll_scan_dir( dir, 1 );
-    }
+    if (!dir->poll_initialized) change_poll_scan_dir( dir );
 
     if (!change_poll_timer)
         change_poll_timer = add_timeout_user( CHANGE_POLL_INTERVAL, change_poll_callback, NULL );
@@ -557,11 +548,11 @@ static struct security_descriptor *dir_get_sd( struct object *obj )
 
     /* mode and uid the same? if so, no need to re-generate security descriptor */
     if (obj->sd &&
-        (st.st_mode & (S_IRWXU|S_IRWXO)) == (dir->mode & (S_IRWXU|S_IRWXO)) &&
+        (st.st_mode & (S_IRWXU|S_IRWXG|S_IRWXO)) == (dir->mode & (S_IRWXU|S_IRWXG|S_IRWXO)) &&
         (st.st_uid == dir->uid))
         return obj->sd;
 
-    sd = mode_to_sd( st.st_mode,
+    sd = mode_to_sd( unix_fd, st.st_mode,
                      security_unix_uid_to_sid( st.st_uid ),
                      token_get_primary_group( current->process->token ));
     if (!sd) return obj->sd;
@@ -1377,6 +1368,7 @@ struct object *create_dir_obj( struct fd *fd, unsigned int access, mode_t mode )
     set_fd_user( fd, &dir_fd_ops, &dir->obj );
 #if defined(__APPLE__) && !defined(HAVE_SYS_INOTIFY_H)
     list_init( &dir->poll_entries );
+    dir->poll_initialized = 0;
 #endif
 
     dir_add_to_existing_notify( dir );

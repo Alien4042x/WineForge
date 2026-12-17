@@ -28,4 +28,8 @@ struct wine_preload_info
     size_t size;
 };
 
+#if defined(__APPLE__) && defined(__aarch64__)
+extern void init_darwin_page_mode( char *argv[], const char *(*get_executable_path)(void) );
+#endif
+
 #endif /* __WINE_LOADER_MAIN_H */

@@ -1,9 +1,9 @@
-# Contributing to WineForge
+# Contributing to Hedera
 
-Thank you for contributing to WineForge. Bug reports, focused fixes, tests, and
+Thank you for contributing to Hedera. Bug reports, focused fixes, tests, and
 documentation improvements are welcome.
 
-WineForge is a macOS-focused Wine project that prioritizes upstream compatibility,
+Hedera is a Wine project for Apple Silicon that prioritizes upstream compatibility,
 stability, maintainability, and minimal modifications to the original Wine
 codebase. Contributions should support these priorities while preserving
 compatibility beyond the application that motivated a change.
@@ -83,7 +83,7 @@ the same technical standards, regardless of how the code was written.
 
 ## 6. Pull request requirements
 
-Every significant pull request should explain:
+Address the following points in each significant pull request.
 
 1. What problem is being solved, including how to reproduce it.
 2. What causes the original problem and what evidence supports that diagnosis.
@@ -117,15 +117,15 @@ reviewed together.
 
 ## 8. Maintainer discretion
 
-The WineForge maintainer reserves the right to request changes or reject pull
-requests that:
+The Hedera maintainer may request changes or reject a pull request for any
+of the following reasons.
 
-- Introduce excessive maintenance overhead.
-- Unnecessarily diverge from upstream Wine.
-- Lack sufficient technical justification.
-- Modify unrelated components.
-- Introduce unacceptable regression risks.
-- Conflict with the project's architectural direction.
+- Excessive maintenance overhead.
+- Unnecessary divergence from upstream Wine.
+- Insufficient technical justification.
+- Changes to unrelated components.
+- Unacceptable regression risks.
+- A conflict with the project's architectural direction.
 
 A patch may be rejected even if it improves performance or fixes a specific
 game. Working code is not automatically suitable for inclusion. Acceptance also

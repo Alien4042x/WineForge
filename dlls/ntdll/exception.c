@@ -676,6 +676,29 @@ arch_context_parameters[] =
 
 static const ULONG context_ex_size = 0x20; /* XState functions use a 0x20-byte CONTEXT_EX even on 32-bit */
 
+#ifdef __i386__
+/* wow64-i386-xstate-capability. */
+static XSTATE_CONFIGURATION *get_i386_xstate_config(void)
+{
+    static XSTATE_CONFIGURATION empty_config;
+    static LONG xsave_policy;
+    LONG cached, result;
+
+    /* The shared x86 page also serves x64. Cache the process's own provider once. */
+    if (user_shared_data->NativeProcessorArchitecture != PROCESSOR_ARCHITECTURE_ARM64)
+        return &user_shared_data->XState;
+
+    if (!(cached = ReadNoFence( &xsave_policy )))
+    {
+        result = RtlIsProcessorFeaturePresent( PF_XSAVE_ENABLED ) ? 1 : -1;
+        cached = InterlockedCompareExchange( &xsave_policy, result, 0 );
+        if (!cached) cached = result;
+    }
+
+    return cached > 0 ? &user_shared_data->XState : &empty_config;
+}
+#endif
+
 static const struct context_parameters *context_get_parameters( ULONG context_flags, const XSTATE_CONFIGURATION **xstate_config )
 {
     unsigned int i;
@@ -687,6 +710,10 @@ static const struct context_parameters *context_get_parameters( ULONG context_fl
             const struct context_parameters *p = &arch_context_parameters[i];
             if (context_flags & ~p->supported_flags) return NULL;
             if (p->arch_flag == CONTEXT_ARM64) *xstate_config = &user_shared_data->XStateArm64;
+#ifdef __i386__
+            else if (p->arch_flag == CONTEXT_i386 && (context_flags & p->xstate_flag))
+                *xstate_config = get_i386_xstate_config();
+#endif
             else *xstate_config = &user_shared_data->XState;
             return p;
         }
@@ -701,6 +728,8 @@ static XSTATE_CONFIGURATION *get_xstate_config(void)
 #elif defined(__arm__)
     static XSTATE_CONFIGURATION empty_config;
     return &empty_config;
+#elif defined(__i386__)
+    return get_i386_xstate_config();
 #else
     return &user_shared_data->XState;
 #endif

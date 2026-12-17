@@ -92,6 +92,8 @@ SYSTEM_DLL_INIT_BLOCK *pLdrSystemDllInitBlock = NULL;
 
 static WOW64INFO *wow64info;
 static WORD ss32_sel;
+/* wow64-i386-xstate-capability. */
+static BOOL i386_xstate_disabled;
 
 /* cpu backend dll functions */
 /* the function prototypes most likely differ from Windows */
@@ -100,6 +102,8 @@ static NTSTATUS (WINAPI *pBTCpuGetContext)(HANDLE,HANDLE,void *,void *);
 static BOOLEAN  (WINAPI *pBTCpuIsProcessorFeaturePresent)(UINT);
 static void     (WINAPI *pBTCpuProcessInit)(void);
 static NTSTATUS (WINAPI *pBTCpuSetContext)(HANDLE,HANDLE,void *,void *);
+/* wow64-local-context-suspend. */
+NTSTATUS (WINAPI *pBTCpuSuspendLocalThread)(HANDLE,ULONG *);
 static void     (WINAPI *pBTCpuThreadInit)(void);
 static void *   (WINAPI *p__wine_get_unix_opcode)(void);
 static void *   (WINAPI *pKiRaiseUserExceptionDispatcher)(void);
@@ -243,6 +247,11 @@ static void __attribute__((used)) call_user_exception_dispatcher( EXCEPTION_RECO
             }
 
             flags = ctx.ContextFlags;
+            if (i386_xstate_disabled)
+            {
+                flags &= ~(CONTEXT_I386_XSTATE & ~CONTEXT_i386);
+                src_ex = NULL;
+            }
             if (src_ex) flags |= CONTEXT_I386_XSTATE;
 
             RtlGetExtendedContextLength( flags, &context_length );
@@ -741,6 +750,10 @@ NTSTATUS WINAPI wow64_NtGetContextThread( UINT *args )
     HANDLE handle = get_handle( &args );
     WOW64_CONTEXT *context = get_ptr( &args );
 
+    if (i386_xstate_disabled && context &&
+        (context->ContextFlags & CONTEXT_I386_XSTATE) == CONTEXT_I386_XSTATE)
+        return STATUS_NOT_SUPPORTED;
+
     return RtlWow64GetThreadContext( handle, context );
 }
 
@@ -826,6 +839,10 @@ NTSTATUS WINAPI wow64_NtSetContextThread( UINT *args )
 {
     HANDLE handle = get_handle( &args );
     WOW64_CONTEXT *context = get_ptr( &args );
+
+    if (i386_xstate_disabled && context &&
+        (context->ContextFlags & CONTEXT_I386_XSTATE) == CONTEXT_I386_XSTATE)
+        return STATUS_NOT_SUPPORTED;
 
     return RtlWow64SetThreadContext( handle, context );
 }
@@ -1024,6 +1041,7 @@ static DWORD WINAPI process_init( RTL_RUN_ONCE *once, void *param, void **contex
     GET_PTR( BTCpuThreadInit );
     GET_PTR( BTCpuResetToConsistentState );
     GET_PTR( BTCpuSetContext );
+    GET_PTR( BTCpuSuspendLocalThread );
     GET_PTR( BTCpuSimulate );
     GET_PTR( BTCpuFlushInstructionCache2 );
     GET_PTR( BTCpuFlushInstructionCacheHeavy );
@@ -1045,6 +1063,10 @@ static DWORD WINAPI process_init( RTL_RUN_ONCE *once, void *param, void **contex
     syscall_tables[1] = *psdwhwin32;
 
     pBTCpuProcessInit();
+
+    i386_xstate_disabled = native_machine == IMAGE_FILE_MACHINE_ARM64 &&
+                         current_machine == IMAGE_FILE_MACHINE_I386 && pBTCpuIsProcessorFeaturePresent &&
+                         !pBTCpuIsProcessorFeaturePresent( PF_XSAVE_ENABLED );
 
     module = (HMODULE)(ULONG_PTR)pLdrSystemDllInitBlock->ntdll_handle;
     init_image_mapping( module );

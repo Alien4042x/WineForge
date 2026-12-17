@@ -1268,7 +1268,7 @@ bool macdrv_preserve_epic_client_view(HWND hwnd, const struct macdrv_win_data *d
     HWND browser;
 
     if (!is_epic_unreal_root_window(hwnd) || !data->client_view ||
-        !macdrv_get_view_d3dmetal_client_surface(data->client_view)) return FALSE;
+        !macdrv_view_has_metal_client_surface(data->client_view)) return FALSE;
     if (!epic_get_browser_rect(hwnd, data, &browser, &rect) || !NtUserIsWindowVisible(browser)) return FALSE;
     return TRUE;
 }
@@ -1281,6 +1281,11 @@ static void macdrv_client_surface_present(struct client_surface *client, HDC hdc
     TRACE("%s\n", debugstr_client_surface(client));
 
     if (!(data = get_win_data(surface->client.hwnd))) return;
+    if (data->metal_surfaces && !hedera_accept_restore(data, client))
+    {
+        release_win_data(data);
+        return;
+    }
     if (is_epic_unreal_root_window(surface->client.hwnd))
     {
         /* Epic CEF composition path: keep this Metal surface visible and mask around the browser child. */
@@ -1323,14 +1328,18 @@ struct client_surface *macdrv_CreateClientSurface(HWND hwnd, int pixel_format, B
     struct macdrv_client_surface *surface;
 
     surface = client_surface_create(&macdrv_client_surface_funcs, hwnd, pixel_format, raw);
+    /* WineForge-Internal: hedera-metal-surface-v1. */
+    if (!surface) return NULL;
     surface->cocoa_view = macdrv_create_view(cgrect_from_rect(surface->client.monitor_rect));
+    if (!surface->cocoa_view)
+    {
+        client_surface_release(&surface->client);
+        return NULL;
+    }
     macdrv_set_view_hidden(surface->cocoa_view, TRUE);
 
-    if (surface)
-    {
-        macdrv_client_surface_update(&surface->client);
-        macdrv_client_surface_present(&surface->client, 0);
-    }
+    macdrv_client_surface_update(&surface->client);
+    macdrv_client_surface_present(&surface->client, 0);
 
     return &surface->client;
 }
@@ -1446,11 +1455,9 @@ void macdrv_DestroyWindow(HWND hwnd)
 
     destroy_cocoa_window(data);
 
-    /* CW HACK 22435 */
-    if (data->d3dmetal_client_surfaces) CFRelease(data->d3dmetal_client_surfaces);
-
     CFDictionaryRemoveValue(win_datas, hwnd);
     release_win_data(data);
+    hedera_destroy_surfaces(data->metal_surfaces);
     free(data);
 }
 
@@ -1849,12 +1856,14 @@ void macdrv_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UINT
     {
         sync_window_position(data, swp_flags, &old_rects);
         if (data->cocoa_window)
+        {
             set_cocoa_window_properties(data);
+            /* Native frame feedback must not overwrite Win32 fullscreen intent. */
+            macdrv_set_window_native_fullscreen(data->cocoa_window,
+                    fullscreen && !(new_style & (WS_CAPTION | WS_CHILD)));
+        }
         /* Recompute the Epic CEF exclusion rect after root-window moves/resizes. */
         epic_update_unreal_client_view_frame(hwnd, data);
-        /* Native frame feedback must not overwrite Win32 fullscreen intent. */
-        macdrv_set_window_native_fullscreen(data->cocoa_window,
-                fullscreen && !(new_style & (WS_CAPTION | WS_CHILD)));
     }
 
     if (new_style & WS_VISIBLE)
@@ -2004,11 +2013,10 @@ bool macdrv_window_got_focus(HWND hwnd)
     if (!(style & WS_MINIMIZE))
     {
         TRACE("setting foreground window to %p\n", hwnd);
-        if (NtUserSetForegroundWindowInternal(hwnd) &&
-            NtUserGetAncestor(hwnd, GA_ROOT) == hwnd && ea_desktop_process &&
+        if (NtUserSetForegroundWindowInternal(hwnd) && ea_desktop_process &&
+            NtUserGetAncestor(hwnd, GA_ROOT) == hwnd &&
             InterlockedExchange(&ea_app_redraw_pending, FALSE))
         {
-            /* WineForge-Internal: launcher-compat/ea-app-focus-return-redraw-v1. */
             NtUserRedrawWindow(hwnd, NULL, 0,
                                RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN);
             NtUserPostMessage(hwnd, WM_PAINT, 0, 0);
@@ -2032,7 +2040,7 @@ void macdrv_window_lost_focus(HWND hwnd)
 
     TRACE("win %p style %08x fg %p\n", hwnd, style, foreground);
 
-    if (NtUserGetAncestor(hwnd, GA_ROOT) == hwnd && ea_desktop_process)
+    if (ea_desktop_process && NtUserGetAncestor(hwnd, GA_ROOT) == hwnd)
         InterlockedExchange(&ea_app_redraw_pending, TRUE);
 
     if (hwnd == foreground && (style & (WS_VISIBLE | WS_MINIMIZE)) == WS_VISIBLE)

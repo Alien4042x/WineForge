@@ -147,6 +147,94 @@ DWORD WINAPI RtlRunOnceComplete( RTL_RUN_ONCE *once, ULONG flags, void *context 
  ***********************************************************************/
 
 
+#if defined(__arm64ec__) || defined(__i386__)
+/* arm64ec/packed-critical-section. i386 runs under WowBox64 here. */
+enum packed_critical_operation
+{
+    PACKED_CRITICAL_COMPARE_EXCHANGE,
+    PACKED_CRITICAL_ADD,
+    PACKED_CRITICAL_EXCHANGE,
+};
+
+/* A critical section is local to the process. Serialize its unaligned fields
+ * without touching the neighboring fields of the caller's packed object. */
+static RTL_SRWLOCK packed_critical_locks[64];
+
+static BOOL needs_packed_critical_access( const LONG *address )
+{
+    ULONG_PTR offset = (ULONG_PTR)address;
+
+    /* The caller can place this field in a packed object. Discard the
+     * compiler's alignment assumption for the typed field pointer. */
+    __asm__( "" : "+r" (offset) );
+    offset &= 0xfff;
+    return (offset & 3) && offset <= 0x1000 - sizeof(*address);
+}
+
+static void CALLBACK release_packed_critical_lock( BOOL normal, void *lock )
+{
+    (void)normal;
+    RtlReleaseSRWLockExclusive( lock );
+}
+
+static LONG update_packed_critical_field( LONG *address, LONG value, LONG expected,
+                                         enum packed_critical_operation operation )
+{
+    RTL_SRWLOCK *lock = &packed_critical_locks[((ULONG_PTR)address >> 4) % ARRAY_SIZE(packed_critical_locks)];
+    LONG previous = 0;
+
+    RtlAcquireSRWLockExclusive( lock );
+    __TRY
+    {
+        MemoryBarrier();
+        memcpy( &previous, address, sizeof(previous) );
+        if (operation == PACKED_CRITICAL_ADD) value = (LONG)((ULONG)previous + (ULONG)value);
+        if (operation != PACKED_CRITICAL_COMPARE_EXCHANGE || previous == expected)
+            memcpy( address, &value, sizeof(value) );
+        MemoryBarrier();
+    }
+    __FINALLY_CTX( release_packed_critical_lock, lock );
+    return previous;
+}
+#else
+static inline BOOL needs_packed_critical_access( const LONG *address )
+{
+    return FALSE;
+}
+#endif
+
+static inline LONG critical_field_compare_exchange( LONG *address, LONG value, LONG expected )
+{
+#if defined(__arm64ec__) || defined(__i386__)
+    if (needs_packed_critical_access( address ))
+        return update_packed_critical_field( address, value, expected, PACKED_CRITICAL_COMPARE_EXCHANGE );
+#endif
+    return InterlockedCompareExchange( address, value, expected );
+}
+
+static inline LONG critical_field_add( LONG *address, LONG value )
+{
+#if defined(__arm64ec__) || defined(__i386__)
+    if (needs_packed_critical_access( address ))
+    {
+        LONG previous = update_packed_critical_field( address, value, 0, PACKED_CRITICAL_ADD );
+        return (LONG)((ULONG)previous + (ULONG)value);
+    }
+#endif
+    return value == 1 ? InterlockedIncrement( address ) : InterlockedDecrement( address );
+}
+
+static inline void critical_field_wake( LONG *address )
+{
+#if defined(__arm64ec__) || defined(__i386__)
+    if (needs_packed_critical_access( address ))
+        update_packed_critical_field( address, 1, 0, PACKED_CRITICAL_EXCHANGE );
+    else
+#endif
+        InterlockedExchange( address, 1 );
+    RtlWakeAddressSingle( address );
+}
+
 static void *no_debug_info_marker = (void *)(ULONG_PTR)-1;
 
 static BOOL crit_section_has_debuginfo( const RTL_CRITICAL_SECTION *crit )
@@ -176,7 +264,7 @@ static inline NTSTATUS wait_semaphore( RTL_CRITICAL_SECTION *crit, int timeout )
     else
     {
         LONG *lock = (LONG *)&crit->LockSemaphore;
-        while (!InterlockedCompareExchange( lock, 0, 1 ))
+        while (!critical_field_compare_exchange( lock, 0, 1 ))
         {
             static const LONG zero;
             /* this may wait longer than specified in case of multiple wake-ups */
@@ -335,8 +423,7 @@ NTSTATUS WINAPI RtlpUnWaitCriticalSection( RTL_CRITICAL_SECTION *crit )
     else
     {
         LONG *lock = (LONG *)&crit->LockSemaphore;
-        InterlockedExchange( lock, 1 );
-        RtlWakeAddressSingle( lock );
+        critical_field_wake( lock );
     }
     return STATUS_SUCCESS;
 }
@@ -347,7 +434,7 @@ NTSTATUS WINAPI RtlpUnWaitCriticalSection( RTL_CRITICAL_SECTION *crit )
  */
 NTSTATUS WINAPI RtlEnterCriticalSection( RTL_CRITICAL_SECTION *crit )
 {
-    if (crit->SpinCount)
+    if (crit->SpinCount && !needs_packed_critical_access( &crit->LockCount ))
     {
         ULONG count;
 
@@ -357,13 +444,13 @@ NTSTATUS WINAPI RtlEnterCriticalSection( RTL_CRITICAL_SECTION *crit )
             if (crit->LockCount > 0) break;  /* more than one waiter, don't bother spinning */
             if (crit->LockCount == -1)       /* try again */
             {
-                if (InterlockedCompareExchange( &crit->LockCount, 0, -1 ) == -1) goto done;
+                if (critical_field_compare_exchange( &crit->LockCount, 0, -1 ) == -1) goto done;
             }
             YieldProcessor();
         }
     }
 
-    if (InterlockedIncrement( &crit->LockCount ))
+    if (critical_field_add( &crit->LockCount, 1 ))
     {
         NTSTATUS status;
 
@@ -389,7 +476,7 @@ done:
 BOOL WINAPI RtlTryEnterCriticalSection( RTL_CRITICAL_SECTION *crit )
 {
     BOOL ret = FALSE;
-    if (InterlockedCompareExchange( &crit->LockCount, 0, -1 ) == -1)
+    if (critical_field_compare_exchange( &crit->LockCount, 0, -1 ) == -1)
     {
         crit->OwningThread   = ULongToHandle(GetCurrentThreadId());
         crit->RecursionCount = 1;
@@ -397,7 +484,7 @@ BOOL WINAPI RtlTryEnterCriticalSection( RTL_CRITICAL_SECTION *crit )
     }
     else if (crit->OwningThread == ULongToHandle(GetCurrentThreadId()))
     {
-        InterlockedIncrement( &crit->LockCount );
+        critical_field_add( &crit->LockCount, 1 );
         crit->RecursionCount++;
         ret = TRUE;
     }
@@ -431,13 +518,13 @@ NTSTATUS WINAPI RtlLeaveCriticalSection( RTL_CRITICAL_SECTION *crit )
 {
     if (--crit->RecursionCount)
     {
-        if (crit->RecursionCount > 0) InterlockedDecrement( &crit->LockCount );
+        if (crit->RecursionCount > 0) critical_field_add( &crit->LockCount, -1 );
         else ERR( "section %p %s is not acquired\n", crit, debugstr_a( crit_section_get_name( crit )));
     }
     else
     {
         crit->OwningThread = 0;
-        if (InterlockedDecrement( &crit->LockCount ) >= 0)
+        if (critical_field_add( &crit->LockCount, -1 ) >= 0)
         {
             /* someone is waiting */
             RtlpUnWaitCriticalSection( crit );

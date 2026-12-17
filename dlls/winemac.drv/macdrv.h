@@ -86,9 +86,6 @@ extern bool allow_software_rendering;
 
 extern UINT64 app_icon_callback;
 extern UINT64 app_quit_request_callback;
-extern UINT64 regcreateopenkeyexa_callback;
-extern UINT64 regqueryvalueexa_callback;
-extern UINT64 regsetvalueexa_callback;
 
 extern const char* debugstr_cf(CFTypeRef t);
 
@@ -253,10 +250,15 @@ struct macdrv_win_data
     unsigned int        per_pixel_alpha : 1;    /* is window using per-pixel alpha? */
     unsigned int        minimized : 1;          /* is window minimized? */
     unsigned int        fullscreen : 1;         /* is the window visible rect fullscreen? (unrelated to native AppKit/Cocoa fullscreen) */
-
-    /* CW HACK 22435 */
-    CFMutableArrayRef   d3dmetal_client_surfaces;
+    /* WineForge-Internal: hedera-metal-surface-v1. */
+    struct hedera_surface *metal_surfaces;
 };
+
+extern bool hedera_accept_restore(const struct macdrv_win_data *, const struct client_surface *);
+/* WineForge-Internal: truevsync. */
+extern INT hedera_escape(PHYSDEV, INT, INT, const void *, INT, void *);
+extern void hedera_restore_surface(struct hedera_key key);
+extern void hedera_destroy_surfaces(struct hedera_surface *head);
 
 struct macdrv_client_surface
 {

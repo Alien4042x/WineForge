@@ -6036,7 +6036,6 @@ struct get_inproc_sync_fd_reply
     char __pad_20[4];
 };
 
-
 struct get_usync_wait_slot_request
 {
     struct request_header __header;
@@ -6049,7 +6048,6 @@ struct get_usync_wait_slot_reply
     char __pad_12[4];
 };
 
-
 struct register_usync_wait_request
 {
     struct request_header __header;
@@ -6061,7 +6059,6 @@ struct register_usync_wait_reply
     struct reply_header __header;
 };
 
-
 struct unregister_usync_wait_request
 {
     struct request_header __header;
@@ -6072,7 +6069,6 @@ struct unregister_usync_wait_reply
     struct reply_header __header;
 };
 
-
 struct wake_usync_waiters_request
 {
     struct request_header __header;
@@ -6082,7 +6078,6 @@ struct wake_usync_waiters_reply
 {
     struct reply_header __header;
 };
-
 
 struct try_wait_all_usync_request
 {
@@ -6096,6 +6091,7 @@ struct try_wait_all_usync_reply
 {
     struct reply_header __header;
 };
+
 
 
 struct get_inproc_alert_fd_request

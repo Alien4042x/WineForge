@@ -9,7 +9,8 @@
     <key>CFBundleExecutable</key>
     <string>wine</string>
     <key>CFBundleIdentifier</key>
-    <string>org.winehq.wine</string>
+    <!-- WineForge-Internal: darwin-arm64/entitled-loader-identity-v1. -->
+    <string>com.alien4042x.wineforgearm.wineloader</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>

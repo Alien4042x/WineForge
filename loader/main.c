@@ -31,6 +31,7 @@
 #include <unistd.h>
 #include <dlfcn.h>
 #include <limits.h>
+#include <stdint.h>
 #ifdef HAVE_SYS_SYSCTL_H
 # include <sys/sysctl.h>
 #endif
@@ -39,6 +40,13 @@
 # include <dlfcn.h>
 # include <mach-o/dyld.h>
 # include <mach-o/getsect.h>
+# ifdef __aarch64__
+#  include <mach/mach.h>
+#  include <mach/mach_vm.h>
+#  ifdef WINE_ARM64_EARLY_RESERVE
+#   include <mach-o/loader.h>
+#  endif
+# endif
 #endif
 
 #include "main.h"
@@ -61,28 +69,149 @@ static struct wine_preload_info preload_info[] =
 #ifdef __x86_64__
     { __wine_reserve,  sizeof(__wine_reserve)  }, /*         0x1000 -    0x200000000: low 8GB */
 #else
-    { (void *)0x1000, 0 },                        /*         0x1000 - end of PAGEZERO */
+    { 0, 0 },                                    /* Filled from the ARM64 host page size and PAGEZERO. */
 #endif
     { 0, 0 }                                      /* end of list */
 };
 
 __attribute((visibility("default"))) struct wine_preload_info *wine_main_preload_info = preload_info;
 
+#ifdef __aarch64__
+static int arm64_reserved_area_owned(const struct wine_preload_info *area, int pagezero)
+{
+    mach_vm_address_t cursor = (size_t)area->addr;
+    mach_vm_address_t end = cursor + area->size;
+    unsigned int regions = 0;
+
+    while (cursor < end && regions++ < 4096)
+    {
+        mach_vm_address_t region = cursor;
+        mach_vm_size_t size = 0;
+        vm_region_basic_info_data_64_t info = {0};
+        mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t object = MACH_PORT_NULL;
+        kern_return_t status = mach_vm_region(mach_task_self(), &region, &size, VM_REGION_BASIC_INFO_64,
+                                              (vm_region_info_t)&info, &count, &object);
+
+        if (MACH_PORT_VALID(object)) mach_port_deallocate(mach_task_self(), object);
+        if (status != KERN_SUCCESS || region > cursor || size <= cursor - region || size > UINT64_MAX - region ||
+            (pagezero && (info.protection || info.max_protection)) ||
+            (!pagezero && (info.protection & VM_PROT_EXECUTE))) return 0;
+        cursor = region + size;
+    }
+    return cursor >= end;
+}
+
+static void arm64_map_reserved_area(const struct wine_preload_info *area)
+{
+    if (mmap(area->addr, area->size, PROT_NONE, MAP_FIXED | MAP_NORESERVE | MAP_PRIVATE | MAP_ANON,
+             -1, 0) != area->addr)
+    {
+        perror("wine: failed to map the loader reservation");
+        exit(1);
+    }
+}
+
+#ifdef WINE_ARM64_EARLY_RESERVE
+/* darwin-arm64/early-preload-ownership-v1. */
+__asm__(".zerofill WFA_NATIVE,reserve");
+static char early_native[0x40000000] __attribute__((used,section("WFA_NATIVE,reserve")));
+__asm__(".zerofill WINE_TOP_DOWN,reserve");
+static char early_high[0x2000000] __attribute__((used,section("WINE_TOP_DOWN,reserve")));
+static struct wine_preload_info early_areas[4];
+
+static int early_area(const char *name, unsigned int index, int pagezero)
+{
+    const struct mach_header_64 *header = (const struct mach_header_64 *)_dyld_get_image_header(0);
+    const struct load_command *cmd;
+    size_t left, start, end;
+    intptr_t slide = _dyld_get_image_vmaddr_slide(0);
+    unsigned int i;
+
+    if (!header || header->magic != MH_MAGIC_64 || header->filetype != MH_EXECUTE || slide < 0) return 0;
+    cmd = (const struct load_command *)(header + 1);
+    left = header->sizeofcmds;
+    for (i = 0; i < header->ncmds; ++i)
+    {
+        if (left < sizeof(*cmd) || cmd->cmdsize < sizeof(*cmd) || cmd->cmdsize > left) return 0;
+        if (cmd->cmd == LC_SEGMENT_64 && cmd->cmdsize >= sizeof(struct segment_command_64))
+        {
+            const struct segment_command_64 *seg = (const struct segment_command_64 *)cmd;
+            if (!strncmp(seg->segname, name, sizeof(seg->segname)))
+            {
+                if (seg->filesize || !seg->vmsize || seg->vmaddr > SIZE_MAX - (size_t)slide) return 0;
+                start = pagezero ? 0 : seg->vmaddr + slide;
+                if (seg->vmsize > SIZE_MAX - start || start > SIZE_MAX - 0xffff) return 0;
+                end = (start + seg->vmsize) & ~(size_t)0xffff;
+                start = pagezero ? 0x10000 : (start + 0xffff) & ~(size_t)0xffff;
+                if (start >= end || (pagezero && (seg->vmaddr || end < 0x100000000ULL ||
+                                                end > (size_t)header))) return 0;
+                early_areas[index].addr = (void *)start;
+                early_areas[index].size = end - start;
+                return 1;
+            }
+        }
+        left -= cmd->cmdsize;
+        cmd = (const struct load_command *)((const char *)cmd + cmd->cmdsize);
+    }
+    return 0;
+}
+
+static void init_early_reserved_areas(void)
+{
+    unsigned int i;
+    int low, native, high;
+
+    if (sysconf(_SC_PAGESIZE) != 4096)
+    {
+        fprintf(stderr, "wine: early ARM64 reservations require native 4 KiB pages (WINE_DARWIN_NATIVE_4K=1)\n");
+        exit(1);
+    }
+    low = early_area("__PAGEZERO", 0, 1);
+    native = early_area("WFA_NATIVE", 1, 0);
+    high = early_area("WINE_TOP_DOWN", 2, 0);
+    if (!low || !native || !high ||
+        !arm64_reserved_area_owned(&early_areas[0], 1) ||
+        !arm64_reserved_area_owned(&early_areas[1], 0) || !arm64_reserved_area_owned(&early_areas[2], 0))
+    {
+        fprintf(stderr, "wine: early reservation layout not verified low=%d native=%d high=%d\n", low, native, high);
+        exit(1);
+    }
+    for (i = 0; i < 3; ++i) arm64_map_reserved_area(&early_areas[i]);
+    wine_main_preload_info = early_areas;
+}
+#endif
+#endif
+
 static void init_reserved_areas(void)
 {
-    int i;
-
-#ifndef __x86_64__
+#ifdef __aarch64__
+#ifdef WINE_ARM64_EARLY_RESERVE
+    init_early_reserved_areas();
+#else
     Dl_info dli;
-    /* Fill in the size of PAGEZERO */
-    if (dladdr( __func__, &dli ))
+    unsigned long size = 0;
+    long page_size = sysconf(_SC_PAGESIZE);
+
+    /* Match the host's geometry before ntdll gives these pages to Wine. */
+    if (dladdr(__func__, &dli)) getsegmentdata(dli.dli_fbase, "__PAGEZERO", &size);
+    if ((page_size != 4096 && page_size != 16384) || size < 0x200000000ULL ||
+        size % page_size || size > (size_t)dli.dli_fbase)
     {
-        unsigned long size = 0;
-        getsegmentdata( dli.dli_fbase, "__PAGEZERO", &size );
-        if (size)
-            wine_main_preload_info[0].size = size - (intptr_t)wine_main_preload_info[0].addr;
+        fprintf(stderr, "wine: invalid ARM64 PAGEZERO geometry\n");
+        exit(1);
     }
+    preload_info[0].addr = (void *)(uintptr_t)page_size;
+    preload_info[0].size = size - page_size;
+    if (!arm64_reserved_area_owned(&preload_info[0], 1))
+    {
+        fprintf(stderr, "wine: ARM64 PAGEZERO reservation has unverified ownership\n");
+        exit(1);
+    }
+    arm64_map_reserved_area(&preload_info[0]);
 #endif
+#else
+    int i;
 
     for (i = 0; wine_main_preload_info[i].size != 0; i++)
     {
@@ -90,6 +219,7 @@ static void init_reserved_areas(void)
         mmap(wine_main_preload_info[i].addr, wine_main_preload_info[i].size, PROT_NONE,
              MAP_FIXED | MAP_NORESERVE | MAP_PRIVATE | MAP_ANON, -1, 0);
     }
+#endif
 }
 
 #else
@@ -165,6 +295,7 @@ static const char *get_self_exe(void)
     return NULL;
 }
 
+
 static void *try_dlopen( const char *argv0 )
 {
     char *dir, *path, *p;
@@ -196,6 +327,10 @@ static void *try_dlopen( const char *argv0 )
 int main( int argc, char *argv[] )
 {
     void *handle;
+
+#if defined(__APPLE__) && defined(__aarch64__)
+    init_darwin_page_mode( argv, get_self_exe );
+#endif
 
     init_reserved_areas();
 

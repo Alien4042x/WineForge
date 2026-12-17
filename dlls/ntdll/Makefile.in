@@ -24,7 +24,6 @@ SOURCES = \
 	heap.c \
 	large_int.c \
 	loader.c \
-	pe_patches.c \
 	locale.c \
 	math.c \
 	misc.c \
@@ -51,16 +50,12 @@ SOURCES = \
 	time.c \
 	unix/alpc.c \
 	unix/debug.c \
-	unix/d3dmetal_loader.c \
-	unix/dxmt_loader.c \
 	unix/env.c \
 	unix/file.c \
-	unix/graphics_policy.c \
-	unix/launcher_policy.c \
+	unix/graphics_runtime.c \
 	unix/loader.c \
 	unix/loadorder.c \
 	unix/process.c \
-	unix/wfdxcompat_loader.c \
 	unix/registry.c \
 	unix/security.c \
 	unix/serial.c \
@@ -79,8 +74,7 @@ SOURCES = \
 	unix/usync.c \
 	unwind.c \
 	version.c \
-	wcstring.c \
-	wfdxcompat_loader.c
+	wcstring.c
 
 EXTRA_OBJS = unix/version.o
 

@@ -35,12 +35,12 @@
 #import "cocoa_app.h"
 #import "cocoa_event.h"
 #import "cocoa_opengl.h"
-#import "d3dmetal_objc.h" /* CW HACK 22435 */
 
 #pragma GCC diagnostic ignored "-Wdeclaration-after-statement"
 
 WINE_DEFAULT_DEBUG_CHANNEL(macdrv);
 WINE_DECLARE_DEBUG_CHANNEL(bitblt);
+WINE_DECLARE_DEBUG_CHANNEL(hedera);
 
 @interface NSWindow (PrivatePreventsActivation)
 
@@ -238,6 +238,30 @@ static inline BOOL stage_manager_enabled(void)
 @end
 
 
+/* WineForge-Internal: hedera-metal-surface-v1. */
+/* Shared by the window binding, content view and layer. No Wine pointers
+ * or cleanup callbacks here. A removed Metal child invalidates pending draws. */
+/* WineForge-Internal: truevsync. */
+@interface HederaSignal : NSObject
+{
+@public
+    struct hedera_key key;
+    uint64_t state;
+    unsigned int display_request; /* 0 backend, 1 unsynchronized, 2 synchronized */
+}
+@end
+@implementation HederaSignal
+@end
+
+@interface HederaMetalLayer : CAMetalLayer
+{
+@public
+    HederaSignal *signal;
+    unsigned int applied_request;
+    BOOL backend_sync;
+}
+@end
+
 @interface WineMetalView : WineBaseView
 {
     id<MTLDevice> _device;
@@ -275,10 +299,9 @@ static inline BOOL stage_manager_enabled(void)
     CGRect _metalViewExclusionRect;
     CAShapeLayer *_metalViewMaskLayer;
     NSMutableDictionary<NSNumber*, CALayerHost*>* _caLayerHosts;
-@public
-    void *d3dmetal_client_surface;   /* CW HACK 22435 */
 }
 
+@property (atomic, retain) HederaSignal *metalSignal;
 @property (readonly, nonatomic) BOOL everHadGLContext;
 
     - (void) addGLContext:(WineOpenGLContext*)context;
@@ -383,6 +406,7 @@ static inline BOOL stage_manager_enabled(void)
 
 @implementation WineContentView
 
+@synthesize metalSignal;
 @synthesize everHadGLContext = _everHadGLContext;
 
     - (instancetype) initWithFrame:(NSRect)frame
@@ -400,6 +424,7 @@ static inline BOOL stage_manager_enabled(void)
 
     - (void) dealloc
     {
+        [metalSignal release];
         [markedText release];
         [glContexts release];
         [pendingGlContexts release];
@@ -601,6 +626,8 @@ static inline BOOL stage_manager_enabled(void)
         [self setAutoresizesSubviews:YES];
         [self addSubview:view positioned:NSWindowBelow relativeTo:nil];
         _metalView = view;
+        if (self.metalSignal && [view.layer isKindOfClass:[HederaMetalLayer class]])
+            ((HederaMetalLayer *)view.layer)->signal = [self.metalSignal retain];
         [self updateMetalViewMask];
 
         [(WineWindow*)self.window windowDidDrawContent];
@@ -808,7 +835,10 @@ static inline BOOL stage_manager_enabled(void)
                 [self invalidateHasGLDescendant];
         }
         if (subview == _metalView)
+        {
+            macdrv_cancel_metal_events(self.metalSignal);
             _metalView = nil;
+        }
         [super willRemoveSubview:subview];
     }
 
@@ -930,6 +960,50 @@ static inline BOOL stage_manager_enabled(void)
 @end
 
 
+void macdrv_sync_request(HederaSignal *s, unsigned int mode)
+{
+    if (s) __atomic_store_n(&s->display_request, mode, __ATOMIC_RELEASE);
+}
+
+@implementation HederaMetalLayer
+
+#include "truevsync_layer.h"
+
+    - (void) dealloc
+    {
+        [signal release];
+        [super dealloc];
+    }
+
+    /* The rendering thread may be foreign to Wine. Defer NSView access
+     * to the main thread and pass only an identity to the window queue. */
+    - (id<CAMetalDrawable>) nextDrawable
+    {
+        HederaSignal *s = signal;
+
+        if (s)
+        {
+            struct hedera_key key = {s->key.hwnd, s->key.serial, __atomic_load_n(&s->state, __ATOMIC_ACQUIRE)};
+            [self applyDisplayRequest:s];
+            OnMainThreadAsync(^{
+                WineMetalView *child = (WineMetalView *)self.delegate;
+                WineWindow *window;
+                macdrv_event *event;
+
+                if (!macdrv_metal_current(s, key.epoch) || ![child isKindOfClass:[WineMetalView class]]) return;
+                window = (WineWindow *)child.window;
+                if (![window isKindOfClass:[WineWindow class]]) return;
+                event = macdrv_create_event(METAL_RESTORE, window);
+                event->metal_restore = key;
+                [window.queue postEvent:event];
+                macdrv_release_event(event);
+            });
+        }
+        return [super nextDrawable];
+    }
+
+@end
+
 @implementation WineMetalView
 
     - (id) initWithFrame:(NSRect)frame device:(id<MTLDevice>)device
@@ -958,7 +1032,7 @@ static inline BOOL stage_manager_enabled(void)
 
     - (CALayer*) makeBackingLayer
     {
-        CAMetalLayer *layer = [WineMetalLayer layer];   /* CW HACK 22435 */
+        CAMetalLayer *layer = [HederaMetalLayer layer];
         layer.device = _device;
         layer.framebufferOnly = YES;
         layer.magnificationFilter = kCAFilterNearest;
@@ -3721,8 +3795,12 @@ void macdrv_set_view_hidden(WineContentView *view, bool hidden)
 {
 @autoreleasepool
 {
+    HederaSignal *signal = view.metalSignal;
+
     OnMainThreadAsync(^{
         [view setHidden:hidden];
+        if (signal)
+            TRACE_(hedera)("HM_VIS %llu %u\n", (unsigned long long)signal->key.serial, !view.hidden);
         [(WineWindow*)view.window updateForGLSubviews];
     });
 }
@@ -3816,6 +3894,39 @@ WineMetalView *macdrv_view_create_metal_view(WineContentView *view, id<MTLDevice
     });
 
     return metalView;
+}
+
+bool macdrv_view_has_metal_client_surface(WineContentView *view)
+{
+    @autoreleasepool
+    {
+        return [view isKindOfClass:[WineContentView class]] && view.metalSignal != nil;
+    }
+}
+
+HederaSignal *macdrv_bind_metal_view(WineContentView *view, struct hedera_key key)
+{
+    HederaSignal *signal = [[HederaSignal alloc] init];
+
+    if (!signal) return nil;
+    signal->key = key;
+    view.metalSignal = signal;
+    return signal;
+}
+
+void macdrv_cancel_metal_events(HederaSignal *signal)
+{
+    if (signal) __atomic_add_fetch(&signal->state, 1, __ATOMIC_RELEASE);
+}
+
+bool macdrv_metal_current(HederaSignal *signal, uint64_t epoch)
+{
+    return __atomic_load_n(&signal->state, __ATOMIC_ACQUIRE) == epoch;
+}
+
+void macdrv_release_metal_signal(HederaSignal *signal)
+{
+    [signal release];
 }
 
 CAMetalLayer *macdrv_view_get_metal_layer(WineMetalView *view)
@@ -4047,20 +4158,6 @@ void macdrv_set_view_backing_size(WineContentView *view, const int backing_size[
 {
     if ([view isKindOfClass:[WineContentView class]])
         [view wine_setBackingSize:backing_size];
-}
-
-/* CW HACK 22435 */
-void *macdrv_get_view_d3dmetal_client_surface(WineContentView *view)
-{
-    if ([view isKindOfClass:[WineContentView class]])
-        return view->d3dmetal_client_surface;
-    return NULL;
-}
-
-void macdrv_set_view_d3dmetal_client_surface(WineContentView *view, void *client_surface)
-{
-    if ([view isKindOfClass:[WineContentView class]])
-        view->d3dmetal_client_surface = client_surface;
 }
 
 /***********************************************************************

@@ -50,10 +50,18 @@ struct vulkan_instance_extensions
 #undef USE_VK_EXT
 };
 
+/* Wine 12.0-rc2 omits this provisional extension from the generated
+ * lists. Keep it private to the host, including on the WoW64 path. */
+#if defined(__APPLE__) && defined(__aarch64__)
+#define WINE_VK_HOST_DEVICE_EXTS ALL_VK_DEVICE_EXTS USE_VK_EXT(VK_KHR_portability_subset)
+#else
+#define WINE_VK_HOST_DEVICE_EXTS ALL_VK_DEVICE_EXTS
+#endif
+
 struct vulkan_device_extensions
 {
 #define USE_VK_EXT(x) unsigned has_ ## x : 1;
-    ALL_VK_DEVICE_EXTS
+    WINE_VK_HOST_DEVICE_EXTS
 #undef USE_VK_EXT
 };
 

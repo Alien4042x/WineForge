@@ -88,6 +88,7 @@ enum {
 #define DECLARE_CLASS(x) typedef struct __ ## x x
 #define DECLARE_PROTO(x) typedef struct __ ## x *x ## _id
 #endif
+DECLARE_CLASS(HederaSignal);
 DECLARE_CLASS(WineContentView);
 DECLARE_CLASS(WineEventQueue);
 DECLARE_CLASS(WineMetalView);
@@ -251,10 +252,13 @@ extern int macdrv_get_monitors(CGDirectDisplayID adapter_id, struct macdrv_monit
 extern CFDataRef macdrv_copy_display_edid(CGDirectDisplayID display_id);
 
 
+/* WineForge-Internal: hedera-metal-surface-v1.
+ * Events do not own a client surface. A serial also disambiguates reused HWNDs. */
+struct hedera_key { void *hwnd; uint64_t serial, epoch; };
+
 /* event */
 enum {
     APP_QUIT_REQUESTED,
-    CLIENT_SURFACE_PRESENTED, /* CW HACK 22435 */
     DISPLAYS_CHANGED,
     HOTKEY_PRESS,
     KEY_PRESS,
@@ -275,6 +279,7 @@ enum {
     WINDOW_FRAME_CHANGED,
     WINDOW_RESIZE_ENDED,
     WINDOW_RESTORE_REQUESTED,
+    METAL_RESTORE,
     NUM_EVENT_TYPES
 };
 
@@ -296,10 +301,7 @@ typedef struct macdrv_event {
         struct {
             int reason;
         }                                           app_quit_requested;
-        /* CW HACK 22435 */
-        struct {
-            void           *client_surface;
-        }                                           client_surface_presented;
+        struct hedera_key metal_restore;
         struct {
             bool activating;
         }                                           displays_changed;
@@ -478,6 +480,13 @@ extern void macdrv_remove_view_opengl_context(WineContentView *view, WineOpenGLC
 extern MTLDevice_id macdrv_create_metal_device(void);
 extern void macdrv_release_metal_device(MTLDevice_id device);
 extern WineMetalView *macdrv_view_create_metal_view(WineContentView *view, MTLDevice_id device);
+extern bool macdrv_view_has_metal_client_surface(WineContentView *view);
+extern HederaSignal *macdrv_bind_metal_view(WineContentView *view, struct hedera_key key);
+/* WineForge-Internal: truevsync. */
+extern void macdrv_sync_request(HederaSignal *, unsigned int);
+extern void macdrv_cancel_metal_events(HederaSignal *signal);
+extern bool macdrv_metal_current(HederaSignal *signal, uint64_t epoch);
+extern void macdrv_release_metal_signal(HederaSignal *signal);
 extern CAMetalLayer *macdrv_view_get_metal_layer(WineMetalView *view);
 extern void macdrv_view_release_metal_view(WineMetalView *view);
 extern WineMetalSwapChain_id macdrv_create_view_swapchain(WineContentView *view);
@@ -530,10 +539,5 @@ extern void macdrv_destroy_status_item(WineStatusItem *item);
 extern void macdrv_set_status_item_image(WineStatusItem *item, CGImageRef cgimage);
 extern void macdrv_set_status_item_tooltip(WineStatusItem *item, CFStringRef cftip);
 
-
-/* CW HACK 22435 */
-extern void macdrv_client_surface_presented(const macdrv_event *event);
-extern void *macdrv_get_view_d3dmetal_client_surface(WineContentView *view);
-extern void macdrv_set_view_d3dmetal_client_surface(WineContentView *view, void *client_surface);
 
 #endif  /* __WINE_MACDRV_COCOA_H */

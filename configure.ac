@@ -16,6 +16,15 @@ AC_PREREQ([2.69d],[AC_CONFIG_AUX_DIR(tools)],
 
 dnl **** Command-line arguments ****
 
+# darwin-arm64/early-preload-ownership-v1.
+AC_ARG_ENABLE(arm-early-reserve,
+    AS_HELP_STRING([--enable-arm-early-reserve],[reserve address space during native ARM64 loader startup (4 KiB mode only)]),
+    [case "$enableval" in
+       yes|no) ;;
+       *) AC_MSG_ERROR([--enable-arm-early-reserve accepts only yes or no]) ;;
+     esac], [enable_arm_early_reserve=no])
+AC_SUBST(WINELOADER_DEFS, "")
+
 AC_ARG_ENABLE(archs, AS_HELP_STRING([--enable-archs={i386,x86_64,arm,aarch64,arm64ec,none}],[enable multiple architectures for PE compilation]))
 AC_ARG_ENABLE(win16, AS_HELP_STRING([--disable-win16],[do not include Win16 support]))
 AC_ARG_ENABLE(win64, AS_HELP_STRING([--enable-win64],[build a Win64 emulator on AMD64 (won't run Win32 binaries)]))
@@ -179,6 +188,14 @@ case $build_os in
   cygwin*|mingw32*) AC_SUBST(toolsext,".exe") ;;
   *) AC_SUBST(toolsext,"") ;;
 esac
+
+if test "x$enable_arm_early_reserve" = xyes
+then
+    case $HOST_ARCH-$host_os in
+      aarch64-darwin*) ;;
+      *) AC_MSG_ERROR([--enable-arm-early-reserve requires a native Darwin ARM64 host]) ;;
+    esac
+fi
 
 case $host_os in
   mingw32*|cygwin*)
@@ -977,7 +994,6 @@ case $host_os in
 
   darwin*)
     LIBEXT="dylib"
-    AC_SUBST(BSM_LIBS,"-lbsm")
     DLLFLAGS="$DLLFLAGS -fPIC"
     LDDLLFLAGS="-fPIC"
     enable_winemac_drv=${enable_winemac_drv:-yes}
@@ -997,7 +1013,13 @@ case $host_os in
       aarch64)
         wine_use_preloader=no
         WINELOADER_PROGRAMS="wine.app"
-        AS_VAR_APPEND([WINELOADER_LDFLAGS],[" -Wl,-segalign,0x4000,-pagezero_size,0x200000000"])
+        if test "x$enable_arm_early_reserve" = xyes
+        then
+            WINELOADER_DEFS="-DWINE_ARM64_EARLY_RESERVE"
+            AS_VAR_APPEND([WINELOADER_LDFLAGS],[" -Wl,-segalign,0x4000,-pagezero_size,0x100000000,-segaddr,WINE_TOP_DOWN,0x7ff000000000,-segaddr,WFA_NATIVE,0x100100000"])
+        else
+            AS_VAR_APPEND([WINELOADER_LDFLAGS],[" -Wl,-segalign,0x4000,-pagezero_size,0x200000000"])
+        fi
         AS_VAR_APPEND([WINELOADER_LDFLAGS],[" -Wl,-no_fixup_chains"])
         WINE_TRY_CFLAGS([-Wl,-x86_64_layout_emulation],[AS_VAR_APPEND([WINELOADER_LDFLAGS],[" -Wl,-x86_64_layout_emulation"])])
         AS_VAR_IF([PROVISIONING_PROFILE],[],[WINE_WARNING([No provisioning profile supplied; Wine will crash on launch on an unmodified macOS system.])])
@@ -3616,7 +3638,6 @@ WINE_CONFIG_MAKEFILE(programs/sort)
 WINE_CONFIG_MAKEFILE(programs/spoolsv)
 WINE_CONFIG_MAKEFILE(programs/start)
 WINE_CONFIG_MAKEFILE(programs/steam.exe)
-WINE_EXTERNAL(programs/steam.exe)
 WINE_CONFIG_MAKEFILE(programs/subst)
 WINE_CONFIG_MAKEFILE(programs/svchost)
 WINE_CONFIG_MAKEFILE(programs/systeminfo)
@@ -3766,9 +3787,8 @@ dnl Rules for generated source files
 
 WINE_APPEND_RULE(
 [dlls/ntdll/unix/version.c: dummy
-	@base=\`GIT_DIR=${wine_srcdir}.git git describe HEAD 2>/dev/null || echo \"wine-\$(PACKAGE_VERSION)\"\`; \\
-	wineforge=\`sed -n -e '1{s/^WineForge version[[[:space:]]]*//;s/^[[[:space:]]]*//;s/[[[:space:]]]*\$\$//;p;q;}' ${wine_srcdir}WINEFORGE_VERSION 2>/dev/null\`; \\
-	test -z \"\$\$wineforge\" || base=\"\$\$base (WineForge \$\$wineforge)\"; \\
+	@read -r hedera < \"${wine_srcdir}HEDERA_VERSION\" && test -n \"\$\$hedera\" || exit 1; \\
+	base=\"wine-\$(PACKAGE_VERSION) (Hedera \$\$hedera)\"; \\
 	version=\`printf '%s\n' \"\$\$base\" | sed -n -e '\$\$s/\(.*\)/const char wine_build[[]] = \"\\1\";/p'\` && (echo \$\$version | cmp -s - \$[@]) || echo \$\$version >\$[@] || (rm -f \$[@] && exit 1)
 programs/winetest/build.rc: dummy
 	@build=\"STRINGTABLE { 1 \\\"\`GIT_DIR=${wine_srcdir}.git git rev-parse HEAD 2>/dev/null\`\\\" }\" && (echo \$\$build | cmp -s - \$[@]) || echo \$\$build >\$[@] || (rm -f \$[@] && exit 1)

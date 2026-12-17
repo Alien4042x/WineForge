@@ -2,7 +2,7 @@
  * USync client shared state
  * WineForge-Internal: usync-v6.
  *
- * Copyright (C) 2026 Radim Vesely
+ * Copyright (C) 2026 Radim Vesely for Hedera
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
