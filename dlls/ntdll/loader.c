@@ -3395,8 +3395,10 @@ done:
 }
 
 #ifdef __arm64ec__
-/* Hedera: Steam expects a Windows path for the game's DXGI module.
- * Keep the client and WebHelper on their original loader paths. */
+static const WCHAR dxgi_system_path[] = L"\\??\\C:\\windows\\system32\\dxgi.dll";
+
+/* The Windows overlay loads into the rendering process, whose executable
+ * can differ from the one Steam originally launched. */
 static BOOL use_system_dxgi_name(void)
 {
     static const WCHAR option[] = L"HEDERA_DXGI_SYSTEM_PATH";
@@ -3409,11 +3411,36 @@ static BOOL use_system_dxgi_name(void)
 
     if (!base || !base[1]) return FALSE;
     base++;
-    if (!wcsicmp( base, L"steam.exe" ) || !wcsicmp( base, L"steamwebhelper.exe" )) return FALSE;
+    if (!wcsicmp( base, L"steam.exe" ) || !wcsicmp( base, L"steamwebhelper.exe" ) ||
+        !wcsicmp( base, L"gameoverlayui.exe" ) || !wcsicmp( base, L"gameoverlayui64.exe" ) ||
+        !wcsicmp( base, L"steamerrorreporter.exe" ) || !wcsicmp( base, L"steamerrorreporter64.exe" ))
+        return FALSE;
     status = RtlQueryEnvironmentVariable( NULL, option, ARRAY_SIZE(option) - 1, value, ARRAY_SIZE(value), &len );
     if (status == STATUS_VARIABLE_NOT_FOUND)
-        return !wcsicmp( base, L"KingdomCome.exe" ) && find_basename_module( L"gameoverlayrenderer64.dll" );
+        return find_basename_module( L"gameoverlayrenderer64.dll" ) != NULL;
     return !status && len == wcslen( base ) && !wcsnicmp( base, value, len );
+}
+
+/* When Steam arrives after DXGI, resolve the system name to the existing
+ * provider. Do not rename a live module or alias an app-local dxgi.dll. */
+static WINE_MODREF *find_steam_dxgi( const UNICODE_STRING *name )
+{
+    struct resolve_graphics_runtime_module_params p = { .machine = IMAGE_FILE_MACHINE_ARM64EC,
+                                                        .name = L"dxgi.dll" };
+    WINE_MODREF *wm;
+
+    if (name->Length != sizeof(dxgi_system_path) - sizeof(WCHAR) ||
+        wcsicmp( name->Buffer, dxgi_system_path ) ||
+        !(wm = find_basename_module( p.name )) || !use_system_dxgi_name()) return NULL;
+    if (find_fullname_module( name )) return NULL;
+    if (WINE_UNIX_CALL( unix_resolve_graphics_runtime_module, &p ) != STATUS_BUFFER_TOO_SMALL ||
+        p.wfdx || p.required_size != wm->ldr.FullDllName.Length + 5 * sizeof(WCHAR)) return NULL;
+    p.path_size = p.required_size;
+    if (!(p.path = RtlAllocateHeap( GetProcessHeap(), 0, p.path_size ))) return NULL;
+    if (WINE_UNIX_CALL( unix_resolve_graphics_runtime_module, &p ) || p.wfdx ||
+        wcscmp( p.path + 4, wm->ldr.FullDllName.Buffer )) wm = NULL;
+    RtlFreeHeap( GetProcessHeap(), 0, p.path );
+    return wm;
 }
 #endif
 
@@ -3455,12 +3482,10 @@ static NTSTATUS open_graphics_runtime_alias( const WCHAR *name, UNICODE_STRING *
      * changes. WFDX matches its provider by the original full path. */
     if (!status && !*pwm && !params.wfdx && !wcsicmp( name, L"dxgi.dll" ) && use_system_dxgi_name())
     {
-        static const WCHAR path[] = L"\\??\\C:\\windows\\system32\\dxgi.dll";
-
-        if (nt_name->MaximumLength >= sizeof(path))
+        if (nt_name->MaximumLength >= sizeof(dxgi_system_path))
         {
-            memcpy( nt_name->Buffer, path, sizeof(path) );
-            nt_name->Length = sizeof(path) - sizeof(WCHAR);
+            memcpy( nt_name->Buffer, dxgi_system_path, sizeof(dxgi_system_path) );
+            nt_name->Length = sizeof(dxgi_system_path) - sizeof(WCHAR);
         }
     }
 #endif
@@ -3544,7 +3569,12 @@ static NTSTATUS find_dll_file( const WCHAR *load_path, const WCHAR *libname, UNI
         }
     }
     else if (!(status = RtlDosPathNameToNtPathName_U_WithStatus( libname, nt_name, NULL, NULL )))
+    {
+#ifdef __arm64ec__
+        if ((*pwm = find_steam_dxgi( nt_name ))) goto done;
+#endif
         status = open_dll_file( nt_name, pwm, mapping, image_info, id );
+    }
 
 done:
     if (status == STATUS_NOT_SUPPORTED) status = STATUS_INVALID_IMAGE_FORMAT;

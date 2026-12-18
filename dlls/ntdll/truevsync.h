@@ -57,14 +57,14 @@ static const char *present_forward( const struct import_context *ctx, const char
     p.name = provider;
     if (WINE_UNIX_CALL( unix_resolve_graphics_runtime_module, &p ) != STATUS_BUFFER_TOO_SMALL || p.wfdx)
         return NULL;
-    if (name[0] == 'C' && !wcsicmp( wm->ldr.FullDllName.Buffer, L"C:\\windows\\system32\\dxgi.dll" ) &&
-        use_system_dxgi_name())
+    /* Steam can attach after the external provider has already loaded. */
+    if (name[0] == 'C' && use_system_dxgi_name())
     {
         /* Steam needs the provider's factory for the system DXGI name.
          * Dynamic lookups have no caller identity. Keep direct game imports
          * on TrueVsync, which delegates to the provider after resolution. */
         if (ctx->dynamic || !wcsicmp( importer, L"gameoverlayrenderer64.dll" )) return NULL;
-        return forward;
+        if (!wcsicmp( wm->ldr.FullDllName.Buffer, L"C:\\windows\\system32\\dxgi.dll" )) return forward;
     }
     if (p.required_size != wm->ldr.FullDllName.Length + 5 * sizeof(WCHAR)) return NULL;
     p.path_size = p.required_size;
