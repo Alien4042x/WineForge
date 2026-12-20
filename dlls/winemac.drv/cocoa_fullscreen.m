@@ -264,6 +264,9 @@ void macdrv_cocoa_fullscreen_reconcile(NSWindow *window)
     {
         if (native && state->managed)
         {
+            /* Wine initiated the exit. A new fullscreen request can arrive
+             * before AppKit completes it, even before windowWillExitFullScreen. */
+            state->suspended = TRUE;
             state->transitioning = TRUE;
             [window toggleFullScreen:nil];
         }
@@ -316,8 +319,7 @@ void macdrv_cocoa_fullscreen_transition(NSWindow *window, BOOL entering, BOOL co
     if ((!entering && !failed) || (entering && failed))
     {
         state->managed = FALSE;
-        /* Wine temporarily closes a native window while hiding it. That is
-         * not a user request to leave fullscreen when it is shown again. */
+        /* Only a user exit should suppress a pending fullscreen request. */
         state->suppressed = state->requested && !state->suspended;
         if (!state->restoreResizable)
             [window setStyleMask:window.styleMask & ~NSWindowStyleMaskResizable];
