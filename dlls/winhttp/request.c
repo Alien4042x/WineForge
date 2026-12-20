@@ -2922,7 +2922,7 @@ static DWORD read_reply( struct request *request )
     if (!request->netconn) return ERROR_WINHTTP_INCORRECT_HANDLE_STATE;
     if (!request->reply && !(request->reply = malloc( MAX_REPLY_LEN ))) return ERROR_OUTOFMEMORY;
 
-    do
+    for (;;)
     {
         buflen = MAX_REPLY_LEN;
         if ((ret = read_line( request, &buflen ))) return ret;
@@ -2944,7 +2944,16 @@ static DWORD read_reply( struct request *request )
         TRACE( "version [%s] status code [%s] status text [%s]\n", debugstr_an(request->reply, len),
                debugstr_w(status_code), debugstr_a(status_text) );
 
-    } while (!wcscmp( status_code, L"100" )); /* ignore "100 Continue" responses */
+        if (wcscmp( status_code, L"100" )) break;
+
+        /* WineForge-Internal: winhttp/continue-response. */
+        /* Consume the interim header section before reading the final status line. */
+        do
+        {
+            buflen = MAX_REPLY_LEN;
+            if ((ret = read_line( request, &buflen ))) return ret;
+        } while (request->reply[0]);
+    }
 
     if ((ret = process_header( request, L"Status", status_code,
                                WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE, FALSE ))) return ret;
