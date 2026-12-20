@@ -437,7 +437,7 @@ static const OSType WineHotKeySignature = 'Wine';
  * A nested window procedure would reuse the last syscall's saved stack
  * pointer. Let AppKit use the cached limits for this transition and
  * refresh them when the owner next processes sent messages. */
-static bool defer_resize_query(WineEventQueue *queue, const macdrv_event *event)
+static bool defer_resize_query(WineEventQueue *queue, const macdrv_event *event, bool changing_display)
 {
     macdrv_query *query = event->query_event.query;
     TEB *teb;
@@ -445,9 +445,15 @@ static bool defer_resize_query(WineEventQueue *queue, const macdrv_event *event)
     macdrv_event *deferred;
 
     if (query->type != QUERY_MIN_MAX_INFO && query->type != QUERY_RESIZE_START) return false;
-    teb = NtCurrentTeb();
-    if (!teb || !teb->DeallocationStack || sp < (ULONG_PTR)teb->DeallocationStack ||
-        sp >= (ULONG_PTR)teb->Tib.StackBase) return false;
+
+    /* win32u holds display_lock across the mode change. Even on the Unix
+     * stack, a resize callback can reenter it via GetSystemMetrics. */
+    if (!changing_display)
+    {
+        teb = NtCurrentTeb();
+        if (!teb || !teb->DeallocationStack || sp < (ULONG_PTR)teb->DeallocationStack ||
+            sp >= (ULONG_PTR)teb->Tib.StackBase) return false;
+    }
 
     /* The synchronous request belongs to AppKit. Give the queued
      * request its own lifetime and keep it out of this wait loop. */
@@ -465,11 +471,11 @@ static bool defer_resize_query(WineEventQueue *queue, const macdrv_event *event)
 
 
 /***********************************************************************
- *              OnMainThread
+ *              run_on_main_thread
  *
  * Run a block on the main thread synchronously.
  */
-void OnMainThread(dispatch_block_t block)
+static void run_on_main_thread(dispatch_block_t block, bool changing_display)
 {
 @autoreleasepool
 {
@@ -509,7 +515,7 @@ void OnMainThread(dispatch_block_t block)
                 while (!finished &&
                        (macDrvEvent = [queue getEventMatchingMask:event_mask_for_type(QUERY_EVENT)]))
                 {
-                    if (!defer_resize_query(queue, macDrvEvent->event))
+                    if (!defer_resize_query(queue, macDrvEvent->event, changing_display))
                         queue->event_handler(macDrvEvent->event);
                 }
 
@@ -524,6 +530,17 @@ void OnMainThread(dispatch_block_t block)
         dispatch_release(semaphore);
     }
 }
+}
+
+
+void OnMainThread(dispatch_block_t block)
+{
+    run_on_main_thread(block, false);
+}
+
+void OnMainThreadForDisplayChange(dispatch_block_t block)
+{
+    run_on_main_thread(block, true);
 }
 
 

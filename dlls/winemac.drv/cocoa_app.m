@@ -2448,7 +2448,7 @@ int macdrv_set_display_mode(CGDirectDisplayID displayID, CGDisplayModeRef displa
 {
     __block int ret;
 
-    OnMainThread(^{
+    OnMainThreadForDisplayChange(^{
         ret = [[WineApplicationController sharedController] setMode:display_mode forDisplay:displayID];
     });
 
