@@ -1,5 +1,6 @@
 /*
  * MACDRV Cocoa event queue code
+ * WineForge-Internal: hedera-metal-v1.
  *
  * Copyright 2011, 2012, 2013 Ken Thomases for CodeWeavers Inc.
  *
@@ -432,6 +433,37 @@ static const OSType WineHotKeySignature = 'Wine';
     }
 
 
+/* A native graphics call may wait for AppKit on the Windows stack.
+ * A nested window procedure would reuse the last syscall's saved stack
+ * pointer. Let AppKit use the cached limits for this transition and
+ * refresh them when the owner next processes sent messages. */
+static bool defer_resize_query(WineEventQueue *queue, const macdrv_event *event)
+{
+    macdrv_query *query = event->query_event.query;
+    TEB *teb;
+    ULONG_PTR sp = (ULONG_PTR)&teb;
+    macdrv_event *deferred;
+
+    if (query->type != QUERY_MIN_MAX_INFO && query->type != QUERY_RESIZE_START) return false;
+    teb = NtCurrentTeb();
+    if (!teb || !teb->DeallocationStack || sp < (ULONG_PTR)teb->DeallocationStack ||
+        sp >= (ULONG_PTR)teb->Tib.StackBase) return false;
+
+    /* The synchronous request belongs to AppKit. Give the queued
+     * request its own lifetime and keep it out of this wait loop. */
+    deferred = macdrv_create_event(QUERY_EVENT_NO_PREEMPT_WAIT, event->window);
+    deferred->query_event.query = macdrv_create_query();
+    deferred->query_event.query->type = query->type;
+    deferred->query_event.query->window = [event->window retain];
+    [queue postEvent:deferred];
+    macdrv_release_event(deferred);
+
+    query->status = false;
+    macdrv_set_query_done(query);
+    return true;
+}
+
+
 /***********************************************************************
  *              OnMainThread
  *
@@ -477,7 +509,8 @@ void OnMainThread(dispatch_block_t block)
                 while (!finished &&
                        (macDrvEvent = [queue getEventMatchingMask:event_mask_for_type(QUERY_EVENT)]))
                 {
-                    queue->event_handler(macDrvEvent->event);
+                    if (!defer_resize_query(queue, macDrvEvent->event))
+                        queue->event_handler(macDrvEvent->event);
                 }
 
                 if (!finished)
