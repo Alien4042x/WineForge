@@ -32,9 +32,9 @@ struct launcher_process_policy
 static const struct launcher_process_policy launcher_process_policies[] =
 {
     /* WineForge-Internal: launcher-compat/steam-cef-software-v1.
-     * Retain the Intel WineForge software/single-process policy for the root
-     * browser and leave child command lines untouched. Games continue to use
-     * the selected graphics backend independently. */
+     * Keep the software compositor in the browser so Steam's login window
+     * gets frames while the renderer remains independently restartable.
+     * Leave child command lines and game graphics settings untouched. */
     {
         L"steamwebhelper.exe",
         L"\\Steam\\bin\\cef\\",
@@ -90,7 +90,7 @@ static const WCHAR steam_cef_root_args[] =
     L" --no-sandbox"
     L" --disable-gpu"
     L" --disable-gpu-compositing"
-    L" --single-process"
+    L" --in-process-gpu"
     L" --disable-stack-profiler";
 
 static BOOL string_contains_ci( const WCHAR *string, const WCHAR *needle )
