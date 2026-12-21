@@ -1645,6 +1645,60 @@ static void copy_dos_path_string( WCHAR **src, WCHAR **dst, UNICODE_STRING *str,
     }
 }
 
+/* WineForge-Internal: launcher-compat/battlenet-cef-startup-v1. */
+static const WCHAR *battlenet_startup_args( const UNICODE_STRING *image, const char * const *argv,
+                                           unsigned int cmdline_len )
+{
+    static const WCHAR default_x86[] = u"\\Program Files (x86)\\Battle.net\\Battle.net.exe";
+    static const WCHAR default_x64[] = u"\\Program Files\\Battle.net\\Battle.net.exe";
+    static const WCHAR empty[] = u"";
+    const WCHAR *suffix, *path;
+    BOOL has_js = FALSE, has_gpu = FALSE;
+    unsigned int len = image->Length / sizeof(WCHAR);
+
+    if (len <= 6 || wcsncmp( image->Buffer, u"\\??\\", 4 ) || image->Buffer[5] != ':')
+        return empty;
+    path = image->Buffer + 6;
+    len -= 6;
+    if ((len != ARRAY_SIZE(default_x86) - 1 || wcsnicmp( path, default_x86, len )) &&
+        (len != ARRAY_SIZE(default_x64) - 1 || wcsnicmp( path, default_x64, len )))
+        return empty;
+
+    for (; *argv; ++argv)
+    {
+        const char *arg = *argv;
+        if (!strcmp( arg, "--" ) ||
+            (!strncasecmp( arg, "--type", 6 ) && (!arg[6] || arg[6] == '=')))
+            return empty;
+        if (!strncasecmp( arg, "--js-flags", 10 ) && (!arg[10] || arg[10] == '='))
+            has_js = TRUE;
+        if (!strncasecmp( arg, "--in-process-gpu", 16 ) && (!arg[16] || arg[16] == '='))
+            has_gpu = TRUE;
+    }
+    if (!has_js && !has_gpu) suffix = u" --in-process-gpu --js-flags=--jitless";
+    else if (!has_js) suffix = u" --js-flags=--jitless";
+    else if (!has_gpu) suffix = u" --in-process-gpu";
+    else return empty;
+
+    if (cmdline_len + wcslen( suffix ) * sizeof(WCHAR) >= 32767 * sizeof(WCHAR))
+        return empty;
+    return suffix;
+}
+
+static void copy_startup_command_line( WCHAR **src, WCHAR **dst, UNICODE_STRING *str,
+                                       unsigned int len, const WCHAR *suffix )
+{
+    unsigned int extra = wcslen( suffix );
+
+    copy_unicode_string( src, dst, str, len );
+    if (!extra) return;
+
+    memcpy( *dst - 1, suffix, (extra + 1) * sizeof(WCHAR) );
+    *dst += extra;
+    str->Length += extra * sizeof(WCHAR);
+    str->MaximumLength += extra * sizeof(WCHAR);
+}
+
 static inline WCHAR *get_dos_path( WCHAR *nt_path )
 {
     if (nt_path[4] && nt_path[5] == ':') return nt_path + 4; /* skip the \??\ prefix */
@@ -1933,6 +1987,8 @@ static RTL_USER_PROCESS_PARAMETERS *build_initial_params(void)
     RTL_USER_PROCESS_PARAMETERS *params = NULL;
     SIZE_T size, env_pos, env_size;
     WCHAR *dst, *cmdline, *path, *bootstrap;
+    const WCHAR *cef_args;
+    unsigned int cmdline_len;
     WCHAR *env = get_initial_environment( &env_pos, &env_size );
     WCHAR *curdir = get_initial_directory();
     HANDLE session_key, ifeo_key;
@@ -2005,13 +2061,15 @@ static RTL_USER_PROCESS_PARAMETERS *build_initial_params(void)
 
     main_wargv = build_wargv( get_dos_path( nt_name.Buffer ));
     cmdline = build_command_line( main_wargv );
+    cmdline_len = wcslen( cmdline ) * sizeof(WCHAR);
+    cef_args = battlenet_startup_args( &nt_name, (const char * const *)(main_argv + 1), cmdline_len );
 
     TRACE( "image %s cmdline %s dir %s\n",
            debugstr_w(main_wargv[0]), debugstr_w(cmdline), debugstr_w(curdir) );
 
     size = (sizeof(*params)
             + MAX_PATH * sizeof(WCHAR)  /* curdir */
-            + (wcslen( cmdline ) + 1) * sizeof(WCHAR)  /* command line */
+            + cmdline_len + (wcslen( cef_args ) + 1) * sizeof(WCHAR)  /* command line */
             + (wcslen( main_wargv[0] ) + 1) * sizeof(WCHAR) * 2 /* image path + window title */
             + env_pos * sizeof(WCHAR));
 
@@ -2033,7 +2091,10 @@ static RTL_USER_PROCESS_PARAMETERS *build_initial_params(void)
     dst = params->CurrentDirectory.DosPath.Buffer + MAX_PATH;
 
     put_unicode_string( main_wargv[0], &dst, &params->ImagePathName );
-    put_unicode_string( cmdline, &dst, &params->CommandLine );
+    {
+        WCHAR *cmdline_src = cmdline;
+        copy_startup_command_line( &cmdline_src, &dst, &params->CommandLine, cmdline_len, cef_args );
+    }
     put_unicode_string( main_wargv[0], &dst, &params->WindowTitle );
     free( nt_name.Buffer );
     free( cmdline );
@@ -2058,7 +2119,9 @@ static RTL_USER_PROCESS_PARAMETERS *build_initial_params(void)
  */
 void init_startup_info(void)
 {
+    static const char * const empty_argv[] = { NULL };
     WCHAR *src, *dst, *env;
+    const WCHAR *cef_args;
     unsigned int status;
     SIZE_T size, info_size, env_size, env_pos;
     RTL_USER_PROCESS_PARAMETERS *params = NULL;
@@ -2110,11 +2173,14 @@ void init_startup_info(void)
 
     virtual_alloc_first_teb();
 
+    /* The Unix loader's argv was parsed from the original Windows command line. */
+    cef_args = battlenet_startup_args( &nt_name, main_argc > 2
+             ? (const char * const *)(main_argv + 2) : empty_argv, info->cmdline_len );
     size = (sizeof(*params)
             + info->imagepath_len + sizeof(WCHAR)
             + MAX_PATH * sizeof(WCHAR)  /* curdir */
             + info->dllpath_len + sizeof(WCHAR)
-            + info->cmdline_len + sizeof(WCHAR)
+            + info->cmdline_len + (wcslen( cef_args ) + 1) * sizeof(WCHAR)
             + info->title_len + sizeof(WCHAR)
             + info->desktop_len + sizeof(WCHAR)
             + info->shellinfo_len + sizeof(WCHAR)
@@ -2157,7 +2223,7 @@ void init_startup_info(void)
     params->CurrentDirectory.DosPath.MaximumLength = MAX_PATH * sizeof(WCHAR);
 
     if (info->dllpath_len) copy_unicode_string( &src, &dst, &params->DllPath, info->dllpath_len );
-    copy_unicode_string( &src, &dst, &params->CommandLine, info->cmdline_len );
+    copy_startup_command_line( &src, &dst, &params->CommandLine, info->cmdline_len, cef_args );
     copy_unicode_string( &src, &dst, &params->WindowTitle, info->title_len );
     copy_unicode_string( &src, &dst, &params->Desktop, info->desktop_len );
     copy_unicode_string( &src, &dst, &params->ShellInfo, info->shellinfo_len );

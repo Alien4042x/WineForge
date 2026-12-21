@@ -71,7 +71,7 @@ static const struct launcher_process_policy launcher_process_policies[] =
         L"/Program Files (x86)/Battle.net/",
         NULL,
         NULL,
-        {L"--type=", L"--in-process-gpu", NULL},
+        {L"--type", L"--in-process-gpu", NULL},
         L" --in-process-gpu",
     },
     /* WineForge-Internal: launcher-compat/ubisoft-connect-in-process-gpu-v1. */
@@ -296,38 +296,29 @@ BOOL prepare_epic_preview_command( const WCHAR *app_name, WCHAR **cmd_line )
 }
 #endif
 
-/* Restrict the V8 workaround to the installed clients. Preserve explicit
- * JS configuration and leave CEF subprocess arguments to each client. */
-static BOOL is_jitless_client( const WCHAR *app_name )
+/* Only the installed Ubisoft client needs the V8 workaround. Preserve any
+ * explicit JS configuration and leave CEF subprocesses to the client. */
+static BOOL is_ubisoft_client( const WCHAR *app_name )
 {
-    static const WCHAR *const paths[] =
-    {
-        L"\\Program Files (x86)\\Ubisoft\\Ubisoft Game Launcher\\upc.exe",
-        L"\\Program Files (x86)\\Battle.net\\Battle.net.exe",
-    };
-    unsigned int i, j, len;
+    static const WCHAR path[] = L"\\Program Files (x86)\\Ubisoft\\Ubisoft Game Launcher\\upc.exe";
+    unsigned int i;
 
     if (!app_name || !app_name[0] || app_name[1] != ':') return FALSE;
     app_name += 2;
-    len = lstrlenW( app_name );
-    for (i = 0; i < ARRAY_SIZE(paths); ++i)
+    if (lstrlenW( app_name ) != ARRAY_SIZE(path) - 1) return FALSE;
+    for (i = 0; i < ARRAY_SIZE(path) - 1; ++i)
     {
-        if (len != lstrlenW( paths[i] )) continue;
-        for (j = 0; j < len; ++j)
-        {
-            if (app_name[j] == '/' && paths[i][j] == '\\') continue;
-            if (wcsnicmp( app_name + j, paths[i] + j, 1 )) break;
-        }
-        if (j == len) return TRUE;
+        if (app_name[i] == '/' && path[i] == '\\') continue;
+        if (wcsnicmp( app_name + i, path + i, 1 )) return FALSE;
     }
-    return FALSE;
+    return TRUE;
 }
 
 const WCHAR *get_launcher_process_args( const WCHAR *app_name, const WCHAR *cmd_line )
 {
     unsigned int i, j;
 
-    if (is_jitless_client( app_name ) &&
+    if (is_ubisoft_client( app_name ) &&
         !command_line_has_arg_ci( cmd_line, L"--type" ) &&
         !command_line_has_arg_ci( cmd_line, L"--js-flags" ))
     {
