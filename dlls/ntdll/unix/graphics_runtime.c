@@ -123,16 +123,112 @@ static BOOL d3dmetal_ready( const char *root )
     return TRUE;
 }
 
+static BOOL path_tail_matches( const WCHAR *path, size_t n, const WCHAR *suffix )
+{
+    size_t i, m = wcslen( suffix );
+    if (m > n) return FALSE;
+    path += n - m;
+    for (i = 0; i < m; ++i)
+    {
+        WCHAR c = path[i];
+        if (c == '/') c = '\\';
+        if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+        if (c != suffix[i]) return FALSE;
+    }
+    return TRUE;
+}
+
+static BOOL path_ends_with( const WCHAR *path, const WCHAR *suffix )
+{
+    return path_tail_matches( path, wcslen( path ), suffix );
+}
+
+/* WineForge-Internal: launcher-compat/dxmt-process-selection.
+ * The executable path in main_wargv[0] comes from the mapped image. Never
+ * change the inherited backend, even for an updater that starts a game. */
+static BOOL is_dxmt_launcher(void)
+{
+    static const WCHAR *const paths[] =
+    {
+        u"\\battle.net-setup.exe",
+        u"\\battle.net\\battle.net launcher.exe",
+        u"\\battle.net\\battle.net.exe",
+        u"\\programdata\\battle.net\\agent\\agent.exe",
+        u"\\programdata\\battle.net\\agent\\agenthelper.exe",
+        u"\\ubisoftconnectinstaller.exe",
+        u"\\ubisoft game launcher\\ubisoftconnect.exe",
+        u"\\ubisoft game launcher\\upc.exe",
+        u"\\ubisoft game launcher\\uplaywebcore.exe",
+    };
+    static const WCHAR agent[] = u"\\agent.exe";
+    const WCHAR *image;
+    size_t i, end;
+
+    if (main_image_info.Machine != IMAGE_FILE_MACHINE_I386 || !main_wargv || !(image = main_wargv[0]))
+        return FALSE;
+    for (i = 0; i < ARRAY_SIZE(paths); ++i)
+        if (path_ends_with( image, paths[i] )) return TRUE;
+
+    /* Only the numbered Agent.<build> directory under Blizzard's update root. */
+    if (!path_ends_with( image, agent )) return FALSE;
+    end = wcslen( image ) - (ARRAY_SIZE(agent) - 1);
+    for (i = end; i && image[i - 1] >= '0' && image[i - 1] <= '9'; --i) {}
+    return i != end && path_tail_matches( image, i, u"\\programdata\\battle.net\\agent\\agent." );
+}
+
+static BOOL metal_runtime_ready( const char *root, unsigned int count )
+{
+    unsigned int i;
+
+    if (!root || root[0] != '/') return FALSE;
+    for (i = 0; i < count; i++)
+        if (!runtime_file_readable( root, "aarch64-windows", metal_modules[i] )) return FALSE;
+    if (!runtime_file_readable( root, "aarch64-unix", "winemetal.so" )) return FALSE;
+    /* Reject a Mullion directory accidentally passed as DXMT. */
+    return count != common_count || !runtime_file_readable( root, "aarch64-windows", "d3d12core.dll" );
+}
+
+static BOOL has_i386_modules( const char *root )
+{
+    unsigned int i;
+
+    for (i = 0; i < common_count; i++)
+        if (!runtime_file_readable( root, "i386-windows", metal_modules[i] )) return FALSE;
+    return TRUE;
+}
+
+static BOOL init_launcher_dxmt(void)
+{
+    char *dir, *root;
+
+    /* Only use the installed Wine runtime's sibling package. Do not mix in
+     * files from a build tree, a game directory or an inherited search path. */
+    if (build_dir || !dll_paths || !dll_paths[0] || !is_dxmt_launcher()) return FALSE;
+    if (asprintf( &dir, "%s/../dxmt", dll_paths[0] ) == -1) return FALSE;
+    root = realpath( dir, NULL );
+    free( dir );
+    if (!metal_runtime_ready( root, common_count ) || !has_i386_modules( root ))
+    {
+        free( root );
+        return FALSE;
+    }
+    dxmt_selected = TRUE;
+    module_count = common_count;
+    i386_ready = TRUE;
+    graphics_root = root;
+    return TRUE;
+}
+
 static void init_graphics_runtime(void)
 {
     const char *backend = getenv( "GRAPHICS_BACKEND" );
     const char *root;
-    unsigned int i;
 
     if (!backend || !backend[0]) backend = getenv( "ACTIVE_GRAPHICS_BACKEND" );
     if (!backend) return;
     if (!strcmp( backend, "d3dmetal" ))
     {
+        if (init_launcher_dxmt()) return;
         d3dmetal_selected = TRUE;
         modules = d3dmetal_modules;
         module_count = ARRAY_SIZE(d3dmetal_modules);
@@ -154,31 +250,9 @@ static void init_graphics_runtime(void)
     }
     else return;
 
-    if (!root || root[0] != '/') return;
-    for (i = 0; i < module_count; i++)
-        if (!runtime_file_readable( root, "aarch64-windows", modules[i] )) return;
-    if (!runtime_file_readable( root, "aarch64-unix", "winemetal.so" )) return;
-    /* Reject a Mullion directory accidentally passed as DXMT. */
-    if (dxmt_selected && runtime_file_readable( root, "aarch64-windows", "d3d12core.dll" )) return;
-    for (i = 0; i < common_count; i++)
-        if (!runtime_file_readable( root, "i386-windows", modules[i] )) break;
-    i386_ready = i == common_count;
+    if (!metal_runtime_ready( root, module_count )) return;
+    i386_ready = has_i386_modules( root );
     graphics_root = strdup( root );
-}
-
-static BOOL path_ends_with( const WCHAR *path, const WCHAR *suffix )
-{
-    size_t i, n = wcslen( path ), m = wcslen( suffix );
-    if (m > n) return FALSE;
-    path += n - m;
-    for (i = 0; i < m; ++i)
-    {
-        WCHAR c = path[i];
-        if (c == '/') c = '\\';
-        if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
-        if (c != suffix[i]) return FALSE;
-    }
-    return TRUE;
 }
 
 /* Once the process image and parsed arguments are known, before the PE loader.
