@@ -370,10 +370,6 @@ BOOL wineforge_dxmt_use_steam_vulkan_loader( const UNICODE_STRING *name )
     return FALSE;
 }
 
-#if defined(__APPLE__) && defined(__aarch64__)
-#include "truevsync_unix.h"
-#endif
-
 /* The PE loader resolves backend adapters by basename outside the prefix. */
 NTSTATUS wineforge_resolve_graphics_runtime_module( void *args )
 {
@@ -389,12 +385,20 @@ NTSTATUS wineforge_resolve_graphics_runtime_module( void *args )
     params->required_size = 0;
     params->wfdx = 0;
     pthread_once( &graphics_runtime_once, init_graphics_runtime );
-    /* WineForge-Internal: truevsync. */
-    if ((module = hedera_present_name( params->name )))
+    /* WineForge-Internal: truevsync. Preserve existing per-app opt-outs
+     * as configuration only. No companion is loaded or searched for. */
+    if (params->truevsync)
     {
-        NTSTATUS status = hedera_present_path( module, params->machine, &path );
-        if (status) return status;
-        goto convert;
+        UNICODE_STRING key;
+        if (!d3dmetal_selected || !graphics_root || build_dir || launcher_flags ||
+            params->machine != IMAGE_FILE_MACHINE_ARM64EC) return STATUS_DLL_NOT_FOUND;
+        init_unicode_string( &key, u"hedera-dxgi.dll" );
+        if (get_load_order( &key, TRUE, NULL ) == LO_DISABLED) return STATUS_DLL_NOT_FOUND;
+        if (!ntdll_wcsicmp( params->name, u"d3d11.dll" ))
+        {
+            init_unicode_string( &key, u"hedera-d3d11.dll" );
+            if (get_load_order( &key, TRUE, NULL ) == LO_DISABLED) return STATUS_DLL_NOT_FOUND;
+        }
     }
     if (!(module = graphics_module_name_w( params->name ))) return STATUS_DLL_NOT_FOUND;
     if (wineforge_graphics_module_unavailable( module, params->machine )) return STATUS_INVALID_IMAGE_FORMAT;
@@ -404,7 +408,6 @@ NTSTATUS wineforge_resolve_graphics_runtime_module( void *args )
         if (!strcmp( module, "d3d11.dll" ) || !strcmp( module, "dxgi.dll" )) params->wfdx = launcher_flags;
         if (!strcmp( module, "d3d12.dll" ) && wfdx12) params->wfdx = 12;
     }
-convert:
     path_bytes = strlen( path );
     if (!(wide_path = malloc( (ARRAY_SIZE(unix_prefix) + path_bytes + 1) * sizeof(WCHAR) )))
     {

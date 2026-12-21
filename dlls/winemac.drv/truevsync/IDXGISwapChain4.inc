@@ -33,13 +33,13 @@
     { auto dx = query<IDXGIDeviceSubObject>(); if (!dx) return E_NOINTERFACE; return dx->GetDevice(riid, device); }
     HRESULT STDMETHODCALLTYPE GetBuffer(UINT buffer_idx, REFIID riid, void **surface) override
     { auto dx = query<IDXGISwapChain>(); if (!dx) return E_NOINTERFACE; return dx->GetBuffer(buffer_idx, riid, surface); }
-    HRESULT STDMETHODCALLTYPE SetFullscreenState(WINBOOL fullscreen, IDXGIOutput *target) override
+    HRESULT STDMETHODCALLTYPE SetFullscreenState(BOOL fullscreen, IDXGIOutput *target) override
     { auto dx = query<IDXGISwapChain>(); if (!dx) return E_NOINTERFACE; return dx->SetFullscreenState(fullscreen, target); }
-    HRESULT STDMETHODCALLTYPE GetFullscreenState(WINBOOL *fullscreen, IDXGIOutput **target) override
+    HRESULT STDMETHODCALLTYPE GetFullscreenState(BOOL *fullscreen, IDXGIOutput **target) override
     { auto dx = query<IDXGISwapChain>(); if (!dx) return E_NOINTERFACE; return dx->GetFullscreenState(fullscreen, target); }
     HRESULT STDMETHODCALLTYPE GetDesc(DXGI_SWAP_CHAIN_DESC *desc) override
     { auto dx = query<IDXGISwapChain>(); if (!dx) return E_NOINTERFACE; return dx->GetDesc(desc); }
-    HRESULT STDMETHODCALLTYPE ResizeBuffers(UINT buffer_count, UINT width, UINT height, DXGI_FORMAT format, UINT flags) override
+    DECLSPEC_CHPE_PATCHABLE HRESULT STDMETHODCALLTYPE ResizeBuffers(UINT buffer_count, UINT width, UINT height, DXGI_FORMAT format, UINT flags) override
     { auto dx = query<IDXGISwapChain>(); if (!dx) return E_NOINTERFACE; return dx->ResizeBuffers(buffer_count, width, height, format, flags); }
     HRESULT STDMETHODCALLTYPE ResizeTarget(const DXGI_MODE_DESC *target_mode_desc) override
     { auto dx = query<IDXGISwapChain>(); if (!dx) return E_NOINTERFACE; return dx->ResizeTarget(target_mode_desc); }
@@ -57,7 +57,7 @@
     { auto dx = query<IDXGISwapChain1>(); if (!dx) return E_NOINTERFACE; return dx->GetHwnd(pHwnd); }
     HRESULT STDMETHODCALLTYPE GetCoreWindow(REFIID refiid, void **ppUnk) override
     { auto dx = query<IDXGISwapChain1>(); if (!dx) return E_NOINTERFACE; return dx->GetCoreWindow(refiid, ppUnk); }
-    WINBOOL STDMETHODCALLTYPE IsTemporaryMonoSupported() override
+    BOOL STDMETHODCALLTYPE IsTemporaryMonoSupported() override
     { auto dx = query<IDXGISwapChain1>(); if (!dx) return 0; return dx->IsTemporaryMonoSupported(); }
     HRESULT STDMETHODCALLTYPE GetRestrictToOutput(IDXGIOutput **ppRestrictToOutput) override
     { auto dx = query<IDXGISwapChain1>(); if (!dx) return E_NOINTERFACE; return dx->GetRestrictToOutput(ppRestrictToOutput); }
@@ -89,7 +89,7 @@
     { auto dx = query<IDXGISwapChain3>(); if (!dx) return E_NOINTERFACE; return dx->CheckColorSpaceSupport(colour_space, colour_space_support); }
     HRESULT STDMETHODCALLTYPE SetColorSpace1(DXGI_COLOR_SPACE_TYPE colour_space) override
     { auto dx = query<IDXGISwapChain3>(); if (!dx) return E_NOINTERFACE; return dx->SetColorSpace1(colour_space); }
-    HRESULT STDMETHODCALLTYPE ResizeBuffers1(UINT buffer_count, UINT width, UINT height, DXGI_FORMAT format, UINT flags, const UINT *node_mask, IUnknown *const *present_queue) override
+    DECLSPEC_CHPE_PATCHABLE HRESULT STDMETHODCALLTYPE ResizeBuffers1(UINT buffer_count, UINT width, UINT height, DXGI_FORMAT format, UINT flags, const UINT *node_mask, IUnknown *const *present_queue) override
     { auto dx = query<IDXGISwapChain3>(); if (!dx) return E_NOINTERFACE; return dx->ResizeBuffers1(buffer_count, width, height, format, flags, node_mask, present_queue); }
     HRESULT STDMETHODCALLTYPE SetHDRMetaData(DXGI_HDR_METADATA_TYPE type, UINT size, void *metadata) override
     { auto dx = query<IDXGISwapChain4>(); if (!dx) return E_NOINTERFACE; return dx->SetHDRMetaData(type, size, metadata); }

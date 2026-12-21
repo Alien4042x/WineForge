@@ -34,14 +34,13 @@ static const char *present_forward( const struct import_context *ctx, const char
     const WCHAR *image, *app;
 
     if (!__wine_unixlib_handle || ctx->fwd_depth || (name[0] != 'C' && name[0] != 'D')) return NULL;
-    if (!strcmp( name, "CreateDXGIFactory" )) forward = "hedera-dxgi.HederaFactory";
-    else if (!strcmp( name, "CreateDXGIFactory1" )) forward = "hedera-dxgi.HederaFactory1";
-    else if (!strcmp( name, "CreateDXGIFactory2" )) forward = "hedera-dxgi.HederaFactory2";
-    else if (!strcmp( name, "D3D11CreateDeviceAndSwapChain" )) forward = "hedera-d3d11.HederaDeviceChain";
+    if (!strcmp( name, "CreateDXGIFactory" )) forward = "winemac.drv.HederaFactory";
+    else if (!strcmp( name, "CreateDXGIFactory1" )) forward = "winemac.drv.HederaFactory1";
+    else if (!strcmp( name, "CreateDXGIFactory2" )) forward = "winemac.drv.HederaFactory2";
+    else if (!strcmp( name, "D3D11CreateDeviceAndSwapChain" )) forward = "winemac.drv.HederaDeviceChain";
     else return NULL;
     if (!ctx->importer || !(importer = ctx->importer->ldr.BaseDllName.Buffer)) return NULL;
-    if (!wcsicmp( importer, L"hedera-dxgi.dll" ) || !wcsicmp( importer, L"hedera-d3d11.dll" ) ||
-        !wcsnicmp( importer, L"wfdx-", 5 )) return NULL;
+    if (!wcsnicmp( importer, L"wfdx-", 5 )) return NULL;
     if (!ctx->dynamic && (!wcsicmp( importer, L"dxgi.dll" ) || !wcsicmp( importer, L"d3d11.dll" ) ||
         !wcsicmp( importer, L"d3d12.dll" ) || !wcsicmp( importer, L"d3d12core.dll" ))) return NULL;
     params = NtCurrentTeb()->Peb->ProcessParameters;
@@ -51,8 +50,8 @@ static const char *present_forward( const struct import_context *ctx, const char
     provider = name[0] == 'C' ? L"dxgi.dll" : L"d3d11.dll";
     if (!(wm = get_modref( ctx->module )) || wcsicmp( wm->ldr.BaseDllName.Buffer, provider )) return NULL;
     p.machine = IMAGE_FILE_MACHINE_ARM64EC;
-    p.name = name[0] == 'C' ? L"hedera-dxgi.dll" : L"hedera-d3d11.dll";
-    if (WINE_UNIX_CALL( unix_resolve_graphics_runtime_module, &p ) != STATUS_BUFFER_TOO_SMALL) return NULL;
+    p.truevsync = TRUE;
+    if (wm != find_basename_module( provider )) return NULL;
     /* A game can supply its own dxgi.dll. Only adapt the selected Wine provider. */
     p.name = provider;
     if (WINE_UNIX_CALL( unix_resolve_graphics_runtime_module, &p ) != STATUS_BUFFER_TOO_SMALL || p.wfdx)
@@ -75,15 +74,20 @@ static const char *present_forward( const struct import_context *ctx, const char
     return match ? forward : NULL;
 }
 
-/* Resolve only after WFDX declined the request. A missing optional adapter
- * leaves normal lookup in charge of the original provider export. */
+/* Resolve only after WFDX declined the request. Use the provider directly
+ * if the driver cannot supply this entry point. */
 static BOOL hedera_present_export( const struct import_context *ctx, const char *name, FARPROC *proc )
 {
     const char *forward = present_forward( ctx, name );
     struct import_context target;
+    WINE_MODREF *driver;
 
     if (!forward) return FALSE;
+    /* Never search the application directory for the Wine driver. */
+    driver = find_basename_module( L"winemac.drv" );
+    if (driver && !(driver->ldr.Flags & LDR_WINE_INTERNAL)) return FALSE;
     target = *ctx;
+    target.load_path = system_dir;
     if (ctx->dynamic) target.importer = get_modref( NtCurrentTeb()->Peb->ImageBaseAddress );
     if (!target.importer) return FALSE;
     TRACE( "TrueVsync %s -> %s\n", name, forward );

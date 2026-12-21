@@ -1,4 +1,5 @@
 MODULE    = winemac.drv
+truevsync_EXTRADEFS = -std=c++17 -fno-exceptions -fno-rtti
 UNIXLIB   = winemac.so
 IMPORTS   = uuid rpcrt4 user32 gdi32 win32u advapi32
 DELAYIMPORTS = ole32 shell32 imm32
@@ -32,6 +33,7 @@ SOURCES = \
 	cocoa_status_item.m \
 	cocoa_window.m \
 	display.c \
+	truevsync.cpp \
 	dllmain.c \
 	event.c \
 	gdi.c \

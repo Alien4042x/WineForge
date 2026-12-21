@@ -4,7 +4,7 @@ Use the game’s VSync setting to control display synchronization. TrueVsync fol
 
 ## How it works
 
-For a swapchain associated with a Metal layer, the DXGI adapter handles `Present` and `Present1` as follows.
+For a swapchain associated with a Metal layer, Wine’s Mac driver handles `Present` and `Present1` as follows.
 
 | Game request | Display synchronization | Interval sent to D3DMetal |
 | --- | --- | --- |
@@ -13,12 +13,14 @@ For a swapchain associated with a Metal layer, the DXGI adapter handles `Present
 | Interval 1 with other flags, or intervals 2–4 | On | Original interval |
 | `DXGI_PRESENT_TEST` | Unchanged | Original interval |
 
-If Wine cannot match the request to the layer, the adapter forwards the original interval. USync handles thread waits independently.
+If Wine cannot match the request to the layer, the driver forwards the original interval. USync handles thread waits independently.
 
 ## Integration
 
-Runtime assembly builds `hedera-dxgi.dll` and `hedera-d3d11.dll` from the [DXGI adapter sources](../dlls/dxgi/truevsync/). The [presentation code](../dlls/dxgi/truevsync/dxgi.cpp) coordinates changes to the layer with the [swapchain state](../dlls/dxgi/truevsync/state.h).
+The [Wine loader](../dlls/ntdll/truevsync.h) routes eligible DXGI factory and D3D11 device-and-swapchain calls to the ARM64EC part of `winemac.drv`. D3DMetal creates the device and swapchain. The [Mac driver](../dlls/winemac.drv/truevsync.cpp) tracks [swapchain state](../dlls/winemac.drv/truevsync/state.h) and exposes x64-callable presentation and resize methods.
 
-When the Windows Steam overlay uses the system DXGI path, a named factory import by the game can still use TrueVsync. A game that resolves its factory dynamically may use the provider’s own synchronization instead.
+Build and install `ntdll` and `winemac.drv` together. Omit the old `hedera-dxgi.dll` and `hedera-d3d11.dll` from the runtime. Existing bottles can keep their copies. Wine still honors [per-application disable overrides](../dlls/ntdll/unix/graphics_runtime.c) for those names.
+
+When the Windows Steam overlay uses the system DXGI path, a named factory import by the game can still use TrueVsync. Direct factory imports by the overlay and dynamic factory lookups use the original provider in this mode.
 
 [Fullscreen support](FULLSCREEN.md) · [Hedera](../README.md)

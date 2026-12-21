@@ -75,6 +75,9 @@ struct resolve_graphics_runtime_module_params
     SIZE_T       required_size;
     USHORT       machine;
     USHORT       wfdx; /* output, occupies padding in the 64-bit call */
+#ifdef _WIN64
+    USHORT       truevsync; /* request a D3DMetal provider only */
+#endif
 };
 
 struct resolve_graphics_runtime_module_params32

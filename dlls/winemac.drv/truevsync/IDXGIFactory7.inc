@@ -39,9 +39,9 @@
     { auto dx = query<IDXGIFactory>(); if (!dx) return E_NOINTERFACE; return dx->CreateSoftwareAdapter(swrast, adapter); }
     HRESULT STDMETHODCALLTYPE EnumAdapters1(UINT Adapter, IDXGIAdapter1 **ppAdapter) override
     { auto dx = query<IDXGIFactory1>(); if (!dx) return E_NOINTERFACE; return dx->EnumAdapters1(Adapter, ppAdapter); }
-    WINBOOL STDMETHODCALLTYPE IsCurrent() override
+    BOOL STDMETHODCALLTYPE IsCurrent() override
     { auto dx = query<IDXGIFactory1>(); if (!dx) return 0; return dx->IsCurrent(); }
-    WINBOOL STDMETHODCALLTYPE IsWindowedStereoEnabled() override
+    BOOL STDMETHODCALLTYPE IsWindowedStereoEnabled() override
     { auto dx = query<IDXGIFactory2>(); if (!dx) return 0; return dx->IsWindowedStereoEnabled(); }
     HRESULT STDMETHODCALLTYPE CreateSwapChainForCoreWindow(IUnknown *pDevice, IUnknown *pWindow, const DXGI_SWAP_CHAIN_DESC1 *pDesc, IDXGIOutput *pRestrictToOutput, IDXGISwapChain1 **ppSwapChain) override
     { auto dx = query<IDXGIFactory2>(); if (!dx) return E_NOINTERFACE; return dx->CreateSwapChainForCoreWindow(pDevice, pWindow, pDesc, pRestrictToOutput, ppSwapChain); }
