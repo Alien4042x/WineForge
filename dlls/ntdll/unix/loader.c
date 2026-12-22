@@ -1994,24 +1994,6 @@ static ULONG_PTR get_image_address(void)
 
 #if defined(__APPLE__) && defined(__aarch64__)
 BOOL wineforge_battlenet_cef_cow;
-
-static BOOL is_battlenet_cef_renderer( const WCHAR *const *argv )
-{
-    static const WCHAR suffix[] = u"\\program files (x86)\\battle.net\\battle.net.exe";
-    size_t i, length = wcslen( argv[0] );
-
-    if (length < ARRAY_SIZE(suffix) - 1) return FALSE;
-    for (i = 0; i < ARRAY_SIZE(suffix) - 1; ++i)
-    {
-        WCHAR c = argv[0][length - (ARRAY_SIZE(suffix) - 1) + i];
-        if (c == '/') c = '\\';
-        if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
-        if (c != suffix[i]) return FALSE;
-    }
-    for (i = 1; argv[i]; ++i)
-        if (!ntdll_wcsicmp( argv[i], u"--type=renderer" )) return TRUE;
-    return FALSE;
-}
 #endif
 
 /***********************************************************************
@@ -2031,8 +2013,8 @@ static void start_main_thread(void)
     set_load_order_app_name( main_wargv[0] );
 #if defined(__APPLE__) && defined(__aarch64__)
     wineforge_init_wfdx();
-    wineforge_battlenet_cef_cow = main_image_info.Machine == IMAGE_FILE_MACHINE_I386 &&
-                                is_battlenet_cef_renderer( (const WCHAR *const *)main_wargv );
+    wineforge_battlenet_cef_cow = wineforge_launcher_uses_cef_cow( main_image_info.Machine,
+                                                               (const WCHAR *const *)main_wargv );
 #endif
     init_thread_stack( data->teb, 0, 0, 0 );
     NtCreateKeyedEvent( &keyed_event, GENERIC_READ | GENERIC_WRITE, NULL, 0 );

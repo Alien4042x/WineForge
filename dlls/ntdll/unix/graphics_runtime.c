@@ -123,59 +123,6 @@ static BOOL d3dmetal_ready( const char *root )
     return TRUE;
 }
 
-static BOOL path_tail_matches( const WCHAR *path, size_t n, const WCHAR *suffix )
-{
-    size_t i, m = wcslen( suffix );
-    if (m > n) return FALSE;
-    path += n - m;
-    for (i = 0; i < m; ++i)
-    {
-        WCHAR c = path[i];
-        if (c == '/') c = '\\';
-        if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
-        if (c != suffix[i]) return FALSE;
-    }
-    return TRUE;
-}
-
-static BOOL path_ends_with( const WCHAR *path, const WCHAR *suffix )
-{
-    return path_tail_matches( path, wcslen( path ), suffix );
-}
-
-/* WineForge-Internal: launcher-compat/dxmt-process-selection.
- * The executable path in main_wargv[0] comes from the mapped image. Never
- * change the inherited backend, even for an updater that starts a game. */
-static BOOL is_dxmt_launcher(void)
-{
-    static const WCHAR *const paths[] =
-    {
-        u"\\battle.net-setup.exe",
-        u"\\battle.net\\battle.net launcher.exe",
-        u"\\battle.net\\battle.net.exe",
-        u"\\programdata\\battle.net\\agent\\agent.exe",
-        u"\\programdata\\battle.net\\agent\\agenthelper.exe",
-        u"\\ubisoftconnectinstaller.exe",
-        u"\\ubisoft game launcher\\ubisoftconnect.exe",
-        u"\\ubisoft game launcher\\upc.exe",
-        u"\\ubisoft game launcher\\uplaywebcore.exe",
-    };
-    static const WCHAR agent[] = u"\\agent.exe";
-    const WCHAR *image;
-    size_t i, end;
-
-    if (main_image_info.Machine != IMAGE_FILE_MACHINE_I386 || !main_wargv || !(image = main_wargv[0]))
-        return FALSE;
-    for (i = 0; i < ARRAY_SIZE(paths); ++i)
-        if (path_ends_with( image, paths[i] )) return TRUE;
-
-    /* Only the numbered Agent.<build> directory under Blizzard's update root. */
-    if (!path_ends_with( image, agent )) return FALSE;
-    end = wcslen( image ) - (ARRAY_SIZE(agent) - 1);
-    for (i = end; i && image[i - 1] >= '0' && image[i - 1] <= '9'; --i) {}
-    return i != end && path_tail_matches( image, i, u"\\programdata\\battle.net\\agent\\agent." );
-}
-
 static BOOL metal_runtime_ready( const char *root, unsigned int count )
 {
     unsigned int i;
@@ -203,7 +150,8 @@ static BOOL init_launcher_dxmt(void)
 
     /* Only use the installed Wine runtime's sibling package. Do not mix in
      * files from a build tree, a game directory or an inherited search path. */
-    if (build_dir || !dll_paths || !dll_paths[0] || !is_dxmt_launcher()) return FALSE;
+    if (build_dir || !dll_paths || !dll_paths[0] || !main_wargv ||
+        !wineforge_launcher_prefers_dxmt( main_image_info.Machine, main_wargv[0] )) return FALSE;
     if (asprintf( &dir, "%s/../dxmt", dll_paths[0] ) == -1) return FALSE;
     root = realpath( dir, NULL );
     free( dir );
@@ -260,26 +208,10 @@ static void init_graphics_runtime(void)
 void wineforge_init_wfdx(void)
 {
     const char *video = getenv( "WFDXCOMPAT_D3D12" );
-    const WCHAR *image;
-    BOOL install = FALSE, clean = FALSE, service = FALSE;
-    unsigned int i;
     char *dir;
 
-    if (!is_arm64ec() || build_dir || !main_wargv || !dll_paths || !dll_paths[0]) return;
-    if (!(image = main_wargv[0])) return;
-    if (path_ends_with( image, u"\\rockstar games\\launcher\\launcher.exe" ) ||
-        path_ends_with( image, u"\\rockstar games\\social club\\socialclubhelper.exe" ))
-        launcher_flags = 7; /* context state, GDI, D3D10 */
-    else if (path_ends_with( image, u"\\epic games\\launcher\\portal\\binaries\\win64\\epicgameslauncher.exe" ))
-    {
-        for (i = 1; main_wargv[i]; ++i)
-        {
-            if (!ntdll_wcsicmp( main_wargv[i], u"-Commandlet=selfupdateinstall" )) install = TRUE;
-            if (!ntdll_wcsicmp( main_wargv[i], u"-Commandlet=selfupdateclean" )) clean = TRUE;
-            if (!ntdll_wcsicmp( main_wargv[i], u"-RanAsService" )) service = TRUE;
-        }
-        if ((install && !clean && service) || (clean && !install)) launcher_flags = 9;
-    }
+    if (!is_arm64ec() || build_dir || !main_wargv || !main_wargv[0] || !dll_paths || !dll_paths[0]) return;
+    launcher_flags = wineforge_launcher_wfdx_flags( (const WCHAR *const *)main_wargv );
     wfdx12 = video && !strcmp( video, "1" );
     if (!launcher_flags && !wfdx12) return;
     pthread_once( &graphics_runtime_once, init_graphics_runtime );

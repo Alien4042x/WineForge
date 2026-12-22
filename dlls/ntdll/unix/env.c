@@ -1645,112 +1645,6 @@ static void copy_dos_path_string( WCHAR **src, WCHAR **dst, UNICODE_STRING *str,
     }
 }
 
-/* WineForge-Internal: launcher-compat/process-startup-arguments-v1. */
-enum startup_launcher
-{
-    STARTUP_LAUNCHER_NONE,
-    STARTUP_LAUNCHER_BATTLENET,
-    STARTUP_LAUNCHER_STEAM,
-    STARTUP_LAUNCHER_EPIC,
-};
-
-static enum startup_launcher get_startup_launcher( const UNICODE_STRING *image )
-{
-    static const struct
-    {
-        const WCHAR *path;
-        enum startup_launcher launcher;
-    }
-    paths[] =
-    {
-        {u"\\Program Files (x86)\\Battle.net\\Battle.net.exe", STARTUP_LAUNCHER_BATTLENET},
-        {u"\\Program Files\\Battle.net\\Battle.net.exe", STARTUP_LAUNCHER_BATTLENET},
-        {u"\\Program Files (x86)\\Steam\\steam.exe", STARTUP_LAUNCHER_STEAM},
-        {u"\\Program Files\\Steam\\steam.exe", STARTUP_LAUNCHER_STEAM},
-        {u"\\Program Files (x86)\\Epic Games\\Launcher\\Portal\\Binaries\\Win32\\EpicGamesLauncher.exe", STARTUP_LAUNCHER_EPIC},
-        {u"\\Program Files (x86)\\Epic Games\\Launcher\\Portal\\Binaries\\Win64\\EpicGamesLauncher.exe", STARTUP_LAUNCHER_EPIC},
-        {u"\\Program Files\\Epic Games\\Launcher\\Portal\\Binaries\\Win32\\EpicGamesLauncher.exe", STARTUP_LAUNCHER_EPIC},
-        {u"\\Program Files\\Epic Games\\Launcher\\Portal\\Binaries\\Win64\\EpicGamesLauncher.exe", STARTUP_LAUNCHER_EPIC},
-    };
-    static const WCHAR users[] = u"\\Users\\";
-    static const WCHAR epic_preview[] = u"\\AppData\\Local\\Epic Games\\Launcher\\EpicGamesLauncher.exe";
-    unsigned int i, len = image->Length / sizeof(WCHAR);
-    const WCHAR *path;
-
-    if (len <= 6 || wcsncmp( image->Buffer, u"\\??\\", 4 ) || image->Buffer[5] != ':')
-        return STARTUP_LAUNCHER_NONE;
-
-    path = image->Buffer + 6;
-    len -= 6;
-    for (i = 0; i < ARRAY_SIZE(paths); ++i)
-        if (len == wcslen( paths[i].path ) && !wcsnicmp( path, paths[i].path, len ))
-            return paths[i].launcher;
-
-    /* The per-user Epic Preview is installed directly inside the Windows profile. */
-    i = ARRAY_SIZE(users) - 1;
-    if (len > i && !wcsnicmp( path, users, i ) && path[i] != '\\')
-    {
-        while (i < len && path[i] != '\\') ++i;
-        if (len - i == ARRAY_SIZE(epic_preview) - 1 && !wcsnicmp( path + i, epic_preview, len - i ))
-            return STARTUP_LAUNCHER_EPIC;
-    }
-
-    return STARTUP_LAUNCHER_NONE;
-}
-
-static BOOL startup_arg_is( const char *arg, const char *option )
-{
-    unsigned int len = strlen( option );
-    return !strncasecmp( arg, option, len ) && (!arg[len] || arg[len] == '=');
-}
-
-static const WCHAR *launcher_startup_args( const UNICODE_STRING *image, const char * const *argv,
-                                          unsigned int cmdline_len )
-{
-    static const WCHAR empty[] = u"";
-    enum startup_launcher launcher = get_startup_launcher( image );
-    const WCHAR *suffix = empty;
-    BOOL has_js = FALSE, has_gpu = FALSE;
-
-    if (!launcher) return empty;
-    for (; *argv; ++argv)
-    {
-        const char *arg = *argv;
-        if (!strcmp( arg, "--" ) || startup_arg_is( arg, "--type" ))
-            return empty;
-        if (launcher == STARTUP_LAUNCHER_STEAM && startup_arg_is( arg, "-tcp" ))
-            return empty;
-        if (launcher == STARTUP_LAUNCHER_EPIC && startup_arg_is( arg, "-SkipBuildPatchPrereq" ))
-            return empty;
-        if (launcher == STARTUP_LAUNCHER_BATTLENET)
-        {
-            if (startup_arg_is( arg, "--js-flags" )) has_js = TRUE;
-            if (startup_arg_is( arg, "--in-process-gpu" )) has_gpu = TRUE;
-        }
-    }
-
-    switch (launcher)
-    {
-    case STARTUP_LAUNCHER_BATTLENET:
-        if (!has_js && !has_gpu) suffix = u" --in-process-gpu --js-flags=--jitless";
-        else if (!has_js) suffix = u" --js-flags=--jitless";
-        else if (!has_gpu) suffix = u" --in-process-gpu";
-        break;
-    case STARTUP_LAUNCHER_STEAM:
-        suffix = u" -tcp";
-        break;
-    case STARTUP_LAUNCHER_EPIC:
-        suffix = u" -SkipBuildPatchPrereq";
-        break;
-    default:
-        break;
-    }
-
-    if (cmdline_len + wcslen( suffix ) * sizeof(WCHAR) >= 32767 * sizeof(WCHAR))
-        return empty;
-    return suffix;
-}
-
 static void copy_startup_command_line( WCHAR **src, WCHAR **dst, UNICODE_STRING *str,
                                        unsigned int len, const WCHAR *suffix )
 {
@@ -2128,7 +2022,7 @@ static RTL_USER_PROCESS_PARAMETERS *build_initial_params(void)
     main_wargv = build_wargv( get_dos_path( nt_name.Buffer ));
     cmdline = build_command_line( main_wargv );
     cmdline_len = wcslen( cmdline ) * sizeof(WCHAR);
-    startup_args = launcher_startup_args( &nt_name, (const char * const *)(main_argv + 1), cmdline_len );
+    startup_args = wineforge_launcher_startup_args( &nt_name, (const char * const *)(main_argv + 1), cmdline_len );
 
     TRACE( "image %s cmdline %s dir %s\n",
            debugstr_w(main_wargv[0]), debugstr_w(cmdline), debugstr_w(curdir) );
@@ -2240,7 +2134,7 @@ void init_startup_info(void)
     virtual_alloc_first_teb();
 
     /* The Unix loader's argv was parsed from the original Windows command line. */
-    startup_args = launcher_startup_args( &nt_name, main_argc > 2
+    startup_args = wineforge_launcher_startup_args( &nt_name, main_argc > 2
              ? (const char * const *)(main_argv + 2) : empty_argv, info->cmdline_len );
     size = (sizeof(*params)
             + info->imagepath_len + sizeof(WCHAR)

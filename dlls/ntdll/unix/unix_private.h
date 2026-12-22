@@ -254,6 +254,9 @@ extern NTSTATUS load_builtin( struct pe_mapping_info *pe_mapping, USHORT machine
 /* WineForge-Internal: arm64/dxmt-matched-module-paths-v1. */
 #if defined(__APPLE__) && defined(__aarch64__)
 extern BOOL wineforge_battlenet_cef_cow;
+extern BOOL wineforge_launcher_prefers_dxmt( USHORT machine, const WCHAR *image );
+extern USHORT wineforge_launcher_wfdx_flags( const WCHAR *const *argv );
+extern BOOL wineforge_launcher_uses_cef_cow( USHORT machine, const WCHAR *const *argv );
 #endif
 extern void wineforge_init_wfdx(void);
 extern char *wineforge_graphics_pe_path( const char *name, USHORT machine );
@@ -618,6 +621,8 @@ enum loadorder
 extern void set_load_order_app_name( const WCHAR *app_name );
 extern enum loadorder get_load_order( const UNICODE_STRING *nt_name, BOOL is_system_dir,
                                       const struct pe_mapping_info *pe_mapping );
+extern const WCHAR *wineforge_launcher_startup_args( const UNICODE_STRING *image, const char * const *argv,
+                                                    unsigned int cmdline_len );
 
 static inline WCHAR ntdll_towupper( WCHAR ch )
 {

@@ -53,6 +53,7 @@ SOURCES = \
 	unix/env.c \
 	unix/file.c \
 	unix/graphics_runtime.c \
+	unix/launchers.c \
 	unix/loader.c \
 	unix/loadorder.c \
 	unix/process.c \
