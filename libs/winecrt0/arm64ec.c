@@ -32,6 +32,32 @@
 #include "winnt.h"
 #include "wine/asm.h"
 
+/* WineForge-Internal: arm64ec/memory-exit-thunks.
+ * LLVM can introduce memory libcalls after ARM64EC call lowering (LLVM #101355).
+ * Generate the same exit thunk as a typed call with three integer arguments and
+ * a pointer return, then give LLD a weak mapping through each auxiliary IAT slot.
+ * Mappings on the function names would affect archive symbol resolution. */
+static void * __attribute__((used)) memory_exit_thunk( void *(*func)(void *, const void *, SIZE_T),
+                                                       void *dst, const void *src, SIZE_T size )
+{
+    return func( dst, src, size );
+}
+
+__asm__( ".section .hybmp$x,\"yi\"\n\t"
+         ".weak __imp_memcpy\n\t"
+         ".symidx __imp_memcpy\n\t"
+         ".symidx $iexit_thunk$cdecl$i8$i8i8i8\n\t"
+         ".word 4\n\t"
+         ".weak __imp_memmove\n\t"
+         ".symidx __imp_memmove\n\t"
+         ".symidx $iexit_thunk$cdecl$i8$i8i8i8\n\t"
+         ".word 4\n\t"
+         ".weak __imp_memset\n\t"
+         ".symidx __imp_memset\n\t"
+         ".symidx $iexit_thunk$cdecl$i8$i8i8i8\n\t"
+         ".word 4\n\t"
+         ".text" );
+
 __ASM_GLOBAL_FUNC( __icall_helper_arm64ec,
                    "stp fp, lr, [sp, #-0x10]!\n\t"
                    ".seh_save_fplr_x 16\n\t"
