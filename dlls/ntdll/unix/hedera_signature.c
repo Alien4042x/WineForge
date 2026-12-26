@@ -25,12 +25,10 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#define HEDERA_ARM_RESOURCES "Resources/Engine/WineForgeCore/lib/wine/aarch64-unix/"
-#define HEDERA_ARM_LOADER HEDERA_ARM_RESOURCES "wine.app/Contents/MacOS/wine"
-
-static bool verify_hedera_resource( SecStaticCodeRef host, const char *path, CFStringRef relative_path )
+static bool verify_hedera_resource( SecStaticCodeRef host, const char *path, size_t contents_offset )
 {
     CFDataRef contents;
+    CFStringRef relative_path;
     struct stat st;
     void *view = MAP_FAILED;
     int fd = open( path, O_RDONLY | O_NOFOLLOW );
@@ -42,30 +40,30 @@ static bool verify_hedera_resource( SecStaticCodeRef host, const char *path, CFS
     close( fd );
     if (view == MAP_FAILED) return false;
 
-    if ((contents = CFDataCreateWithBytesNoCopy( NULL, view, st.st_size, kCFAllocatorNull )))
+    if ((relative_path = CFStringCreateWithFileSystemRepresentation( NULL, path + contents_offset )))
     {
-        valid = !SecCodeValidateFileResource( host, relative_path, contents, kSecCSDefaultFlags );
-        CFRelease( contents );
+        if ((contents = CFDataCreateWithBytesNoCopy( NULL, view, st.st_size, kCFAllocatorNull )))
+        {
+            valid = !SecCodeValidateFileResource( host, relative_path, contents, kSecCSDefaultFlags );
+            CFRelease( contents );
+        }
+        CFRelease( relative_path );
     }
     munmap( view, st.st_size );
     return valid;
 }
 
-static bool verify_hedera_host( const char *executable, const char *ntdll_dir,
-                                CFTypeRef team, SecRequirementRef requirement )
+static bool verify_hedera_bundle( const char *executable, const char *ntdll, size_t bundle_length,
+                                  CFTypeRef team, SecRequirementRef requirement )
 {
-    static const char suffix[] = "/Contents/" HEDERA_ARM_LOADER;
-    size_t length = strlen( executable ), suffix_length = sizeof(suffix) - 1;
+    size_t contents_offset = bundle_length + sizeof("/Contents/") - 1;
     CFDictionaryRef info = NULL;
     SecStaticCodeRef host = NULL;
     CFTypeRef host_team, identifier;
     CFURLRef url;
-    char ntdll[PATH_MAX];
-    int ntdll_length;
     bool valid = false;
 
-    if (length <= suffix_length || strcmp( executable + length - suffix_length, suffix )) return false;
-    url = CFURLCreateFromFileSystemRepresentation( NULL, (const UInt8 *)executable, length - suffix_length, true );
+    url = CFURLCreateFromFileSystemRepresentation( NULL, (const UInt8 *)ntdll, bundle_length, true );
     if (!url) return false;
     if (SecStaticCodeCreateWithPath( url, kSecCSDefaultFlags, &host ) ||
         SecStaticCodeCheckValidity( host, kSecCSStrictValidate | kSecCSDoNotValidateResources, requirement ) ||
@@ -77,16 +75,35 @@ static bool verify_hedera_host( const char *executable, const char *ntdll_dir,
         goto done;
 
     /* Check the engine's membership in the signed resource seal without scanning the entire app. */
-    ntdll_length = snprintf( ntdll, sizeof(ntdll), "%s/ntdll.so", ntdll_dir );
-    valid = ntdll_length >= 0 && (size_t)ntdll_length < sizeof(ntdll) &&
-            verify_hedera_resource( host, executable, CFSTR(HEDERA_ARM_LOADER) ) &&
-            verify_hedera_resource( host, ntdll, CFSTR(HEDERA_ARM_RESOURCES "ntdll.so") );
+    valid = verify_hedera_resource( host, executable, contents_offset ) &&
+            verify_hedera_resource( host, ntdll, contents_offset );
 
 done:
     if (info) CFRelease( info );
     if (host) CFRelease( host );
     CFRelease( url );
     return valid;
+}
+
+static bool verify_hedera_host( const char *executable, const char *ntdll_dir,
+                                CFTypeRef team, SecRequirementRef requirement )
+{
+    static const char resources[] = "/Contents/Resources/";
+    char ntdll[PATH_MAX];
+    const char *root;
+    int length;
+
+    length = snprintf( ntdll, sizeof(ntdll), "%s/ntdll.so", ntdll_dir );
+    if (length < 0 || (size_t)length >= sizeof(ntdll)) return false;
+
+    /* Both loaded files must be resources of the same signed application. */
+    for (root = ntdll; (root = strstr( root, resources )); ++root)
+    {
+        size_t bundle_length = root - ntdll;
+        if (bundle_length && !strncmp( executable, ntdll, bundle_length + sizeof(resources) - 1 ) &&
+            verify_hedera_bundle( executable, ntdll, bundle_length, team, requirement )) return true;
+    }
+    return false;
 }
 
 static bool has_managed_architecture_support(void)
