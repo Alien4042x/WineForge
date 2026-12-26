@@ -107,7 +107,7 @@ struct domdoc
     LONG refcount;
     VARIANT_BOOL async;
     VARIANT_BOOL resolving;
-    HRESULT error;
+    struct domparser_error error;
 
     struct domnode *node;
 
@@ -201,6 +201,25 @@ static void attach_doc_node(domdoc *doc, struct domnode *node)
     domnode_release(node);
 }
 
+static void domdoc_clear_parser_error(domdoc *doc)
+{
+    SysFreeString(doc->error.src_text);
+    memset(&doc->error, 0, sizeof(doc->error));
+}
+
+static HRESULT domdoc_parse_stream(domdoc *doc, ISequentialStream *stream, bool utf16)
+{
+    struct domnode *node;
+    HRESULT hr;
+
+    domdoc_clear_parser_error(doc);
+    hr = parse_stream(stream, utf16, doc->node->properties, &doc->error, &node);
+    if (hr == S_OK)
+        attach_doc_node(doc, node);
+
+    return hr;
+}
+
 static inline domdoc *impl_from_IXMLDOMDocument3( IXMLDOMDocument3 *iface )
 {
     return CONTAINING_RECORD(iface, domdoc, IXMLDOMDocument3_iface);
@@ -268,7 +287,6 @@ static HRESULT WINAPI PersistStreamInit_IsDirty(IPersistStreamInit *iface)
 static HRESULT domdoc_load_from_stream(domdoc *doc, ISequentialStream *stream)
 {
     LARGE_INTEGER zero = {{0}};
-    struct domnode *node;
     DWORD read, written;
     IStream *hstream;
     BYTE buf[4096];
@@ -293,16 +311,15 @@ static HRESULT domdoc_load_from_stream(domdoc *doc, ISequentialStream *stream)
     }
 
     hr = IStream_Seek(hstream, zero, STREAM_SEEK_SET, NULL);
-    hr = parse_stream((ISequentialStream *)hstream, false, doc->node->properties, &node);
+    hr = domdoc_parse_stream(doc, (ISequentialStream *)hstream, false);
     IStream_Release(hstream);
 
-    if (!node)
+    if (hr != S_OK)
     {
         ERR("Failed to parse xml\n");
         return E_FAIL;
     }
 
-    attach_doc_node(doc, node);
     return S_OK;
 }
 
@@ -315,7 +332,7 @@ static HRESULT WINAPI PersistStreamInit_Load(IPersistStreamInit *iface, IStream 
     if (!stream)
         return E_INVALIDARG;
 
-    return doc->error = domdoc_load_from_stream(doc, (ISequentialStream *)stream);
+    return doc->error.code = domdoc_load_from_stream(doc, (ISequentialStream *)stream);
 }
 
 static HRESULT WINAPI PersistStreamInit_Save(IPersistStreamInit *iface, IStream *stream, BOOL clr_dirty)
@@ -455,6 +472,7 @@ static ULONG WINAPI domdoc_Release( IXMLDOMDocument3 *iface )
         for (eid = 0; eid < EVENTID_LAST; eid++)
             if (doc->events[eid]) IDispatch_Release(doc->events[eid]);
 
+        domdoc_clear_parser_error(doc);
         release_namespaces(doc);
         free(doc);
     }
@@ -1173,17 +1191,13 @@ static HRESULT WINAPI domdoc_nodeFromID(IXMLDOMDocument3 *iface, BSTR id, IXMLDO
 
 static HRESULT domdoc_onDataAvailable(void *obj, char *ptr, DWORD len)
 {
-    struct domnode *node = NULL;
     ISequentialStream *stream;
     domdoc *doc = obj;
     HRESULT hr;
 
     stream_wrapper_create(ptr, len, &stream);
-    hr = parse_stream(stream, false, doc->node->properties, &node);
+    hr = domdoc_parse_stream(doc, stream, false);
     ISequentialStream_Release(stream);
-
-    if (hr == S_OK)
-        attach_doc_node(doc, node);
 
     return hr;
 }
@@ -1237,7 +1251,7 @@ static HRESULT WINAPI domdoc_load(IXMLDOMDocument3 *iface, VARIANT source, VARIA
             {
             case 0:
                 ERR("SAFEARRAY == NULL\n");
-                hr = doc->error = E_INVALIDARG;
+                hr = doc->error.code = E_INVALIDARG;
                 break;
             case 1:
                 /* Only takes UTF-8 strings.
@@ -1245,7 +1259,7 @@ static HRESULT WINAPI domdoc_load(IXMLDOMDocument3 *iface, VARIANT source, VARIA
                 hr = SafeArrayAccessData(psa, (void**)&str);
                 if (FAILED(hr))
                 {
-                    doc->error = hr;
+                    doc->error.code = hr;
                     WARN("failed to access array data, hr %#lx.\n", hr);
                     break;
                 }
@@ -1253,26 +1267,26 @@ static HRESULT WINAPI domdoc_load(IXMLDOMDocument3 *iface, VARIANT source, VARIA
 
                 if (SUCCEEDED(hr = stream_wrapper_create(str, len + 1, &stream)))
                 {
-                    hr = doc->error = domdoc_load_from_stream(doc, stream);
+                    hr = doc->error.code = domdoc_load_from_stream(doc, stream);
                     ISequentialStream_Release(stream);
                 }
                 SafeArrayUnaccessData(psa);
 
                 if (hr == S_OK)
                 {
-                    hr = doc->error = S_OK;
+                    hr = doc->error.code = S_OK;
                     *result = VARIANT_TRUE;
                 }
                 else
                 {
-                    doc->error = E_FAIL;
+                    doc->error.code = E_FAIL;
                     TRACE("failed to parse document\n");
                 }
 
-                return doc->error == S_OK ? S_OK : S_FALSE;
+                return doc->error.code == S_OK ? S_OK : S_FALSE;
             default:
                 FIXME("unhandled SAFEARRAY dim: %d\n", dim);
-                hr = doc->error = E_NOTIMPL;
+                hr = doc->error.code = E_NOTIMPL;
             }
         }
         break;
@@ -1283,7 +1297,7 @@ static HRESULT WINAPI domdoc_load(IXMLDOMDocument3 *iface, VARIANT source, VARIA
         if (IUnknown_QueryInterface(V_UNKNOWN(&source), &IID_IStream, (void **)&stream) == S_OK
             || IUnknown_QueryInterface(V_UNKNOWN(&source), &IID_ISequentialStream, (void **)&stream) == S_OK)
         {
-            hr = doc->error = domdoc_load_from_stream(doc, stream);
+            hr = doc->error.code = domdoc_load_from_stream(doc, stream);
             if (SUCCEEDED(hr))
                 *result = VARIANT_TRUE;
             ISequentialStream_Release(stream);
@@ -1341,14 +1355,14 @@ static HRESULT WINAPI domdoc_load(IXMLDOMDocument3 *iface, VARIANT source, VARIA
         if (SUCCEEDED(hr))
         {
             doc->node->properties->uri = uri;
-            hr = doc->error = S_OK;
+            hr = doc->error.code = S_OK;
             *result = VARIANT_TRUE;
         }
         else
         {
             if (uri)
                 IUri_Release(uri);
-            doc->error = E_FAIL;
+            doc->error.code = E_FAIL;
         }
     }
 
@@ -1383,14 +1397,10 @@ static HRESULT WINAPI domdoc_get_readyState(IXMLDOMDocument3 *iface, LONG *value
 static HRESULT WINAPI domdoc_get_parseError(IXMLDOMDocument3 *iface, IXMLDOMParseError **obj)
 {
     domdoc *doc = impl_from_IXMLDOMDocument3(iface);
-    BSTR error_string = NULL;
 
     FIXME("%p, %p semi-stub\n", iface, obj);
 
-    if (doc->error)
-        error_string = SysAllocString(L"error");
-
-    return create_parse_error(doc->error, error_string, obj);
+    return create_parse_error(doc->error.code, doc->error.code ? L"error" : NULL, doc->error.src_text, obj);
 }
 
 static HRESULT WINAPI domdoc_get_url(IXMLDOMDocument3 *iface, BSTR *url)
@@ -1462,17 +1472,14 @@ static HRESULT WINAPI domdoc_loadXML(IXMLDOMDocument3 *iface, BSTR data, VARIANT
 
         if (SUCCEEDED(hr = stream_wrapper_create(ptr, lstrlenW(ptr) * sizeof(WCHAR), &stream)))
         {
-            hr = parse_stream(stream, true, doc->node->properties, &node);
+            hr = domdoc_parse_stream(doc, stream, true);
             ISequentialStream_Release(stream);
         }
 
         if (hr == S_OK)
-        {
-            attach_doc_node(doc, node);
             *result = VARIANT_TRUE;
-        }
 
-        doc->error = hr;
+        doc->error.code = hr;
 
         if (FAILED(hr)) hr = S_FALSE;
     }
@@ -1770,12 +1777,25 @@ static HRESULT variant_get_bool_property(const VARIANT *v, VARIANT_BOOL *ret)
     return S_OK;
 }
 
+static HRESULT variant_get_str_property(const VARIANT *v, BSTR *ret)
+{
+    VARIANT dest;
+
+    VariantInit(&dest);
+    if (FAILED(VariantChangeType(&dest, v, 0, VT_BSTR)))
+        return E_FAIL;
+
+    *ret = V_BSTR(&dest);
+    return S_OK;
+}
+
 static HRESULT WINAPI domdoc_setProperty(IXMLDOMDocument3 *iface, BSTR p, VARIANT value)
 {
     domdoc *doc = impl_from_IXMLDOMDocument3(iface);
     struct domdoc_properties *properties = doc->node->properties;
     VARIANT_BOOL b;
     HRESULT hr;
+    BSTR str;
 
     TRACE("%p, %s, %s.\n", iface, debugstr_w(p), debugstr_variant(&value));
 
@@ -1808,12 +1828,12 @@ static HRESULT WINAPI domdoc_setProperty(IXMLDOMDocument3 *iface, BSTR p, VARIAN
 
     if (!wcscmp(p, L"SelectionNamespaces"))
     {
-        if (V_VT(&value) != VT_BSTR)
-            return E_FAIL;
+        if (FAILED(hr = variant_get_str_property(&value, &str)))
+            return hr;
 
         domdoc_properties_clear_selection_namespaces(properties);
         SysFreeString(properties->namespaces.value);
-        properties->namespaces.value = SysAllocString(V_BSTR(&value));
+        properties->namespaces.value = str;
         return xpath_parse_selection_namespaces(properties->namespaces.value, properties);
     }
 

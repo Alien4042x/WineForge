@@ -4562,35 +4562,30 @@ static void parse_context_cleanup(struct parse_context *c)
         ISAXXMLReaderExtension_Release(c->reader_extension);
 }
 
-HRESULT parse_stream(ISequentialStream *stream, bool utf16, const struct domdoc_properties *properties, struct domnode **tree)
+HRESULT parse_stream(ISequentialStream *stream, bool utf16, const struct domdoc_properties *properties,
+        struct domparser_error *error, struct domnode **tree)
 {
+    struct saxparser_error saxerror = { 0 };
     struct parse_context context;
     HRESULT hr;
-    VARIANT v;
 
     *tree = NULL;
 
-    if (FAILED(hr = parse_context_init(&context, properties)))
-        return hr;
+    if (SUCCEEDED(hr = parse_context_init(&context, properties)))
+    {
+        hr = ISAXXMLReaderExtension_parse(context.reader_extension, stream, utf16, &saxerror);
 
-    if (utf16)
-    {
-        hr = ISAXXMLReaderExtension_parseUTF16(context.reader_extension, stream);
-    }
-    else
-    {
-        V_VT(&v) = VT_UNKNOWN;
-        V_UNKNOWN(&v) = (IUnknown *)stream;
-        hr = ISAXXMLReader_parse(context.reader, v);
-    }
+        if (hr == S_OK)
+        {
+            *tree = context.root;
+            context.root = NULL;
+        }
 
-    if (hr == S_OK)
-    {
-        *tree = context.root;
-        context.root = NULL;
+        parse_context_cleanup(&context);
     }
 
-    parse_context_cleanup(&context);
+    error->code = hr;
+    error->src_text = saxerror.src_text;
 
     return hr;
 }
@@ -4981,7 +4976,7 @@ static HRESULT return_validation_error(struct validation_context *ctxt, IXMLDOMP
 
     if (err)
     {
-        if (FAILED(hr = create_parse_error(ctxt->code, NULL, err)))
+        if (FAILED(hr = create_parse_error(ctxt->code, NULL, NULL, err)))
             return hr;
     }
 

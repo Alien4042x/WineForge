@@ -4750,6 +4750,7 @@ static void test_IXMLDOMDocument2(void)
     VARIANT_BOOL b;
     VARIANT var;
     HRESULT hr;
+    BSTR str;
     LONG res;
 
     if (!is_clsid_supported(&CLSID_DOMDocument2, &IID_IXMLDOMDocument2)) return;
@@ -4877,6 +4878,19 @@ static void test_IXMLDOMDocument2(void)
     hr = IXMLDOMDocument2_getProperty(doc2, _bstr_("SelectionNamespaces"), &var);
     ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
     ok(!wcscmp(V_BSTR(&var), L"xmlns:ns=\'uri\'"), "Unexpected value %s.\n", debugstr_w(V_BSTR(&var)));
+    VariantClear(&var);
+
+    str = SysAllocString(L"xmlns:ns=\'uri2\'");
+    V_VT(&var) = VT_BSTR|VT_BYREF;
+    V_BSTRREF(&var) = &str;
+    hr = IXMLDOMDocument2_setProperty(doc2, _bstr_("SelectionNamespaces"), var);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    VariantClear(&var);
+
+    memset(&var, 0, sizeof(var));
+    hr = IXMLDOMDocument2_getProperty(doc2, _bstr_("SelectionNamespaces"), &var);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!wcscmp(V_BSTR(&var), L"xmlns:ns=\'uri2\'"), "Unexpected value %s.\n", debugstr_w(V_BSTR(&var)));
     VariantClear(&var);
 
     V_VT(&var) = VT_BSTR;
@@ -12984,9 +12998,12 @@ todo_wine {
 
 static void test_parseerror(void)
 {
-    IXMLDOMParseError *error;
+    IXMLDOMParseError *error, *error2;
+    IXMLDOMElement *element;
     IXMLDOMDocument *doc;
+    VARIANT_BOOL b;
     HRESULT hr;
+    BSTR str;
 
     doc = create_document(&IID_IXMLDOMDocument);
 
@@ -13009,7 +13026,54 @@ static void test_parseerror(void)
     hr = IXMLDOMParseError_get_linepos(error, NULL);
     ok(hr == E_INVALIDARG, "Unexpected hr %#lx.\n", hr);
 
+    str = (void *)0xdeadbeef;
+    hr = IXMLDOMParseError_get_srcText(error, &str);
+    todo_wine
+    ok(hr == S_FALSE, "Unexpected hr %#lx.\n", hr);
+    ok(!str, "Unexpected text %s.\n", debugstr_w(str));
+
     IXMLDOMParseError_Release(error);
+
+    /* Source text property. */
+    hr = IXMLDOMDocument_loadXML(doc, _bstr_("<a></ab>"), &b);
+    ok(hr == S_FALSE, "Unexpected hr %#lx.\n", hr);
+    hr = IXMLDOMDocument_get_parseError(doc, &error);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+
+    hr = IXMLDOMDocument_get_parseError(doc, &error2);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(error2 != error, "Unexpected error instance.\n");
+    IXMLDOMParseError_Release(error2);
+    hr = IXMLDOMParseError_get_srcText(error, &str);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!!str, "Unexpected text %s.\n", debugstr_w(str));
+    ok(!wcscmp(str, L"<a></ab>"), "Unexpected text %s.\n", debugstr_w(str));
+    SysFreeString(str);
+    IXMLDOMParseError_Release(error);
+
+    hr = IXMLDOMDocument_createElement(doc, _bstr_("e"), &element);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = IXMLDOMDocument_putref_documentElement(doc, element);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    IXMLDOMElement_Release(element);
+    hr = IXMLDOMDocument_get_parseError(doc, &error);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = IXMLDOMParseError_get_srcText(error, &str);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    ok(!!str, "Unexpected text %s.\n", debugstr_w(str));
+    ok(!wcscmp(str, L"<a></ab>"), "Unexpected text %s.\n", debugstr_w(str));
+    SysFreeString(str);
+    IXMLDOMParseError_Release(error);
+    hr = IXMLDOMDocument_loadXML(doc, _bstr_("<a></a>"), &b);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = IXMLDOMDocument_get_parseError(doc, &error);
+    ok(hr == S_OK, "Unexpected hr %#lx.\n", hr);
+    hr = IXMLDOMParseError_get_srcText(error, &str);
+    todo_wine
+    ok(hr == S_FALSE, "Unexpected hr %#lx.\n", hr);
+    ok(!str, "Unexpected text %s.\n", debugstr_w(str));
+    IXMLDOMParseError_Release(error);
+
     IXMLDOMDocument_Release(doc);
 }
 

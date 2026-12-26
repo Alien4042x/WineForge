@@ -100,6 +100,7 @@ static NTSTATUS  (WINAPI *pNtRaiseException)(EXCEPTION_RECORD *rec, CONTEXT *con
 static NTSTATUS  (WINAPI *pRtlGetNativeSystemInformation)(SYSTEM_INFORMATION_CLASS,void*,ULONG,ULONG*);
 #endif
 #if defined(__x86_64__) || defined(__aarch64__)
+static EXCEPTION_DISPOSITION (WINAPI *p__C_specific_handler)(EXCEPTION_RECORD*, ULONG64, CONTEXT*, DISPATCHER_CONTEXT*);
 static NTSTATUS  (WINAPI *pNtContinueEx)(CONTEXT*,KCONTINUE_ARGUMENT*);
 #endif
 
@@ -156,7 +157,6 @@ typedef struct _UNWIND_INFO
  */
 } UNWIND_INFO;
 
-static EXCEPTION_DISPOSITION (WINAPI *p__C_specific_handler)(EXCEPTION_RECORD*, ULONG64, CONTEXT*, DISPATCHER_CONTEXT*);
 static NTSTATUS  (WINAPI *pRtlWow64GetThreadContext)(HANDLE, WOW64_CONTEXT *);
 static NTSTATUS  (WINAPI *pRtlWow64SetThreadContext)(HANDLE, const WOW64_CONTEXT *);
 static NTSTATUS  (WINAPI *pRtlWow64GetCpuAreaInfo)(WOW64_CPURESERVED*,ULONG,WOW64_CPU_AREA_INFO*);
@@ -2742,6 +2742,8 @@ static char call_invoke_c_handler_code[] = {
 static void test___C_specific_handler(void)
 {
     void (*test_exception_code)(void *ctx) = code_mem;
+    char table_buf[FIELD_OFFSET(SCOPE_TABLE, ScopeRecord[2])];
+    SCOPE_TABLE *scope_table = (SCOPE_TABLE *)table_buf;
     IMAGE_AMD64_RUNTIME_FUNCTION_ENTRY rt_func;
     struct exception_code_context ctx;
     DISPATCHER_CONTEXT dispatch;
@@ -2749,7 +2751,6 @@ static void test___C_specific_handler(void)
     CONTEXT context;
     ULONG64 frame;
     EXCEPTION_DISPOSITION ret;
-    SCOPE_TABLE scope_table;
     BOOLEAN res;
 
     if (!p__C_specific_handler)
@@ -2764,13 +2765,13 @@ static void test___C_specific_handler(void)
     memset(&dispatch, 0, sizeof(dispatch));
     dispatch.ImageBase = (ULONG_PTR)GetModuleHandleA(NULL);
     dispatch.ControlPc = dispatch.ImageBase + 0x200;
-    dispatch.HandlerData = &scope_table;
+    dispatch.HandlerData = scope_table;
     dispatch.ContextRecord = &context;
-    scope_table.Count = 1;
-    scope_table.ScopeRecord[0].BeginAddress = 0x200;
-    scope_table.ScopeRecord[0].EndAddress = 0x400;
-    scope_table.ScopeRecord[0].HandlerAddress = (ULONG_PTR)termination_handler-dispatch.ImageBase;
-    scope_table.ScopeRecord[0].JumpTarget = 0;
+    scope_table->Count = 1;
+    scope_table->ScopeRecord[0].BeginAddress = 0x200;
+    scope_table->ScopeRecord[0].EndAddress = 0x400;
+    scope_table->ScopeRecord[0].HandlerAddress = (ULONG_PTR)termination_handler-dispatch.ImageBase;
+    scope_table->ScopeRecord[0].JumpTarget = 0;
     memset(&context, 0, sizeof(context));
 
     termination_handler_called = 0;
@@ -2786,6 +2787,48 @@ static void test___C_specific_handler(void)
             termination_handler_called);
     ok(dispatch.ScopeIndex == 1, "dispatch.ScopeIndex = %ld\n", dispatch.ScopeIndex);
 
+    memset(&rec, 0, sizeof(rec));
+    rec.ExceptionFlags = EXCEPTION_UNWINDING;
+    frame = 0x1234;
+    memset(&dispatch, 0, sizeof(dispatch));
+    dispatch.ImageBase = (ULONG_PTR)GetModuleHandleA(NULL);
+    dispatch.ControlPc = dispatch.ImageBase + 0x202;
+    dispatch.TargetIp = dispatch.ImageBase + 0x200;
+    dispatch.HandlerData = scope_table;
+    dispatch.ContextRecord = &context;
+    scope_table->Count = 2;
+    scope_table->ScopeRecord[0].BeginAddress = 0x200;
+    scope_table->ScopeRecord[0].EndAddress = 0x400;
+    scope_table->ScopeRecord[0].HandlerAddress = (ULONG_PTR)termination_handler-dispatch.ImageBase;
+    scope_table->ScopeRecord[0].JumpTarget = 0x201;
+    scope_table->ScopeRecord[1].BeginAddress = 0x200;
+    scope_table->ScopeRecord[1].EndAddress = 0x400;
+    scope_table->ScopeRecord[1].HandlerAddress = (ULONG_PTR)termination_handler-dispatch.ImageBase;
+    scope_table->ScopeRecord[1].JumpTarget = 0;
+    memset(&context, 0, sizeof(context));
+
+    termination_handler_called = 0;
+    ret = p__C_specific_handler(&rec, frame, &context, &dispatch);
+    ok(ret == ExceptionContinueSearch, "__C_specific_handler returned %x\n", ret);
+    ok(termination_handler_called == 1, "termination_handler_called = %d\n",
+            termination_handler_called);
+    ok(dispatch.ScopeIndex == 2, "dispatch.ScopeIndex = %ld\n", dispatch.ScopeIndex);
+
+    memset(&dispatch, 0, sizeof(dispatch));
+    dispatch.ImageBase = (ULONG_PTR)GetModuleHandleA(NULL);
+    dispatch.ControlPc = dispatch.ImageBase + 0x202;
+    dispatch.TargetIp = dispatch.ImageBase + 0x200;
+    dispatch.HandlerData = scope_table;
+    dispatch.ContextRecord = &context;
+    scope_table->ScopeRecord[0].JumpTarget = 0x200;
+
+    termination_handler_called = 0;
+    ret = p__C_specific_handler(&rec, frame, &context, &dispatch);
+    ok(ret == ExceptionContinueSearch, "__C_specific_handler returned %x\n", ret);
+    ok(termination_handler_called == 0, "termination_handler_called = %d\n",
+            termination_handler_called);
+    ok(dispatch.ScopeIndex == 0, "dispatch.ScopeIndex = %ld\n", dispatch.ScopeIndex);
+
     *(void **)&call_invoke_c_handler_code[9] = invoke_c_handler;
     *(void **)&call_invoke_c_handler_code[25] = check_exception_code;
     test_exception_code = (void *)((char *)code_mem + 0x1000);
@@ -2798,13 +2841,13 @@ static void test___C_specific_handler(void)
     rec.ExceptionCode = 0x123;
     dispatch.ImageBase = (ULONG_PTR)code_mem;
     dispatch.ControlPc = (ULONG_PTR)test_exception_code + 7;
-    dispatch.HandlerData = &scope_table;
+    dispatch.HandlerData = scope_table;
     dispatch.ContextRecord = &context;
-    scope_table.Count = 1;
-    scope_table.ScopeRecord[0].BeginAddress = 0x1000;
-    scope_table.ScopeRecord[0].EndAddress = 0x1013;
-    scope_table.ScopeRecord[0].HandlerAddress = EXCEPTION_EXECUTE_HANDLER;
-    scope_table.ScopeRecord[0].JumpTarget = 0x1014;
+    scope_table->Count = 1;
+    scope_table->ScopeRecord[0].BeginAddress = 0x1000;
+    scope_table->ScopeRecord[0].EndAddress = 0x1013;
+    scope_table->ScopeRecord[0].HandlerAddress = EXCEPTION_EXECUTE_HANDLER;
+    scope_table->ScopeRecord[0].JumpTarget = 0x1014;
 
     ((char *)code_mem)[0x2000] = 1;
     rt_func.BeginAddress = 0x1000;
@@ -9223,6 +9266,97 @@ static void test_restore_context(void)
         ok(0, "unexpected pass %ld\n", pass);
 }
 
+static int termination_handler_called;
+static void WINAPI termination_handler(BOOLEAN abnormal, ULONG64 frame)
+{
+    termination_handler_called++;
+
+    ok(abnormal == TRUE, "abnormal = %x\n", abnormal);
+    ok(frame == 0x1234, "frame = %p\n", (void*)frame);
+}
+
+static void test___C_specific_handler(void)
+{
+    char table_buf[FIELD_OFFSET(SCOPE_TABLE, ScopeRecord[2])];
+    SCOPE_TABLE *scope_table = (SCOPE_TABLE *)table_buf;
+    ULONG64 nonvol_regs[20] = { [10] = 0x1234 };
+    DISPATCHER_CONTEXT dispatch;
+    EXCEPTION_RECORD rec;
+    CONTEXT context;
+    EXCEPTION_DISPOSITION ret;
+
+    memset(&rec, 0, sizeof(rec));
+    rec.ExceptionFlags = EXCEPTION_UNWINDING;
+    memset(&dispatch, 0, sizeof(dispatch));
+    dispatch.ImageBase = (ULONG_PTR)GetModuleHandleA(NULL);
+    dispatch.ControlPc = dispatch.ImageBase + 0x200;
+    dispatch.HandlerData = scope_table;
+    dispatch.ContextRecord = &context;
+    dispatch.NonVolatileRegisters = (BYTE *)nonvol_regs;
+    scope_table->Count = 1;
+    scope_table->ScopeRecord[0].BeginAddress = 0x200;
+    scope_table->ScopeRecord[0].EndAddress = 0x400;
+    scope_table->ScopeRecord[0].HandlerAddress = (ULONG_PTR)termination_handler-dispatch.ImageBase;
+    scope_table->ScopeRecord[0].JumpTarget = 0;
+    memset(&context, 0, sizeof(context));
+
+    termination_handler_called = 0;
+    ret = p__C_specific_handler(&rec, 0xcccc, &context, &dispatch);
+    ok(ret == ExceptionContinueSearch, "__C_specific_handler returned %x\n", ret);
+    ok(termination_handler_called == 1, "termination_handler_called = %d\n",
+            termination_handler_called);
+    ok(dispatch.ScopeIndex == 1, "dispatch.ScopeIndex = %ld\n", dispatch.ScopeIndex);
+
+    ret = p__C_specific_handler(&rec, 0xcccc, &context, &dispatch);
+    ok(ret == ExceptionContinueSearch, "__C_specific_handler returned %x\n", ret);
+    ok(termination_handler_called == 1, "termination_handler_called = %d\n",
+            termination_handler_called);
+    ok(dispatch.ScopeIndex == 1, "dispatch.ScopeIndex = %ld\n", dispatch.ScopeIndex);
+
+    memset(&rec, 0, sizeof(rec));
+    rec.ExceptionFlags = EXCEPTION_UNWINDING;
+    memset(&dispatch, 0, sizeof(dispatch));
+    dispatch.ImageBase = (ULONG_PTR)GetModuleHandleA(NULL);
+    dispatch.ControlPc = dispatch.ImageBase + 0x202;
+    dispatch.TargetPc = dispatch.ImageBase + 0x200;
+    dispatch.HandlerData = scope_table;
+    dispatch.ContextRecord = &context;
+    dispatch.NonVolatileRegisters = (BYTE *)nonvol_regs;
+    scope_table->Count = 2;
+    scope_table->ScopeRecord[0].BeginAddress = 0x200;
+    scope_table->ScopeRecord[0].EndAddress = 0x400;
+    scope_table->ScopeRecord[0].HandlerAddress = (ULONG_PTR)termination_handler-dispatch.ImageBase;
+    scope_table->ScopeRecord[0].JumpTarget = 0x201;
+    scope_table->ScopeRecord[1].BeginAddress = 0x200;
+    scope_table->ScopeRecord[1].EndAddress = 0x400;
+    scope_table->ScopeRecord[1].HandlerAddress = (ULONG_PTR)termination_handler-dispatch.ImageBase;
+    scope_table->ScopeRecord[1].JumpTarget = 0;
+    memset(&context, 0, sizeof(context));
+
+    termination_handler_called = 0;
+    ret = p__C_specific_handler(&rec, 0xcccc, &context, &dispatch);
+    ok(ret == ExceptionContinueSearch, "__C_specific_handler returned %x\n", ret);
+    ok(termination_handler_called == 1, "termination_handler_called = %d\n",
+            termination_handler_called);
+    ok(dispatch.ScopeIndex == 2, "dispatch.ScopeIndex = %ld\n", dispatch.ScopeIndex);
+
+    memset(&dispatch, 0, sizeof(dispatch));
+    dispatch.ImageBase = (ULONG_PTR)GetModuleHandleA(NULL);
+    dispatch.ControlPc = dispatch.ImageBase + 0x202;
+    dispatch.TargetPc = dispatch.ImageBase + 0x200;
+    dispatch.HandlerData = scope_table;
+    dispatch.ContextRecord = &context;
+    dispatch.NonVolatileRegisters = (BYTE *)nonvol_regs;
+    scope_table->ScopeRecord[0].JumpTarget = 0x200;
+
+    termination_handler_called = 0;
+    ret = p__C_specific_handler(&rec, 0xcccc, &context, &dispatch);
+    ok(ret == ExceptionContinueSearch, "__C_specific_handler returned %x\n", ret);
+    ok(termination_handler_called == 0, "termination_handler_called = %d\n",
+            termination_handler_called);
+    ok(dispatch.ScopeIndex == 0, "dispatch.ScopeIndex = %ld\n", dispatch.ScopeIndex);
+}
+
 static void test_mrs_currentel(void)
 {
     DWORD64 (*func_ptr)(void) = code_mem;
@@ -12558,6 +12692,91 @@ static void test_set_live_context(void)
 
     VirtualFree( target_ptr, 0, MEM_RELEASE );
 }
+
+#elif defined(__aarch64__)
+
+static volatile int exit_pc_test;
+static WINAPI DWORD ip_test_thread_proc( void *param )
+{
+    SetEvent( param );
+    while (!exit_pc_test);
+    return ERROR_SUCCESS;
+}
+
+static void test_set_live_context(void)
+{
+    CONTEXT ctx, orig_ctx;
+    HANDLE thread, event;
+    UINT_PTR target;
+    char *target_ptr;
+    DWORD res;
+    int i;
+
+    /* nop followed by jmp to self at offsets 0 and 8 */
+    static const DWORD target_code[] = { 0xd503201f, 0x14000000, 0xd503201f, 0x14000000 };
+
+    target_ptr = VirtualAlloc( NULL, 65536, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE );
+    memcpy( target_ptr, target_code, sizeof(target_code) );
+    FlushInstructionCache( GetCurrentProcess(), target_ptr, sizeof(target_code) );
+    target = (UINT_PTR)target_ptr;
+
+    event = CreateEventW( NULL, TRUE, FALSE, NULL );
+    thread = CreateThread( NULL, 65536, ip_test_thread_proc, event, 0, NULL );
+    ok( thread != NULL, "Failed to create thread: %lx\n", GetLastError() );
+    res = WaitForSingleObject( event, 1000 );
+    ok( !res, "wait returned: %ld\n", res );
+    CloseHandle( event );
+
+    memset( &orig_ctx, 0, sizeof(orig_ctx) );
+    orig_ctx.ContextFlags = CONTEXT_ALL;
+    res = GetThreadContext( thread, &orig_ctx );
+    ok( res, "Failed to get thread context: %lx\n", GetLastError() );
+
+    ctx = orig_ctx;
+    ctx.Pc = target;
+    ctx.V[16].Low = 42;
+    res = SetThreadContext( thread, &ctx );
+    ok( res, "Failed to set thread context: %lx\n", GetLastError() );
+
+    for (i = 0; i < 10; i++)
+    {
+        do
+        {
+            ctx.ContextFlags = CONTEXT_ALL;
+            res = GetThreadContext( thread, &ctx );
+            ok( res, "Failed to get thread context: %lx\n", GetLastError() );
+        } while (ctx.Pc == target);
+        ok( ctx.Pc == target + 4, "IP = %p, expected %p\n", (void *)ctx.Pc, target_ptr + 4 );
+        ok( ctx.V[16].Low == 42, "V16 changed: %Ix\n", ctx.V[16].Low );
+
+        ctx.ContextFlags = CONTEXT_CONTROL;
+        ctx.Pc = target + 8;
+        res = SetThreadContext( thread, &ctx );
+        ok( res, "Failed to set thread context: %lx\n", GetLastError() );
+
+        do
+        {
+            ctx.ContextFlags = CONTEXT_ALL;
+            res = GetThreadContext( thread, &ctx );
+            ok( res, "Failed to get thread context: %lx\n", GetLastError() );
+        } while (ctx.Pc == target + 8);
+        ok( ctx.Pc == target + 12, "IP = %p, expected %p\n", (void *)ctx.Pc, target_ptr + 12 );
+        ok( ctx.V[16].Low == 42, "V16 changed: %Ix\n", ctx.V[16].Low );
+
+        ctx.Pc = target;
+        res = SetThreadContext( thread, &ctx );
+        ok( res, "Failed to set thread context: %lx\n", GetLastError()) ;
+    }
+
+    exit_pc_test = 1;
+    res = SetThreadContext( thread, &orig_ctx );
+    ok( res, "Failed to restore thread context: %lx\n", GetLastError() );
+
+    res = WaitForSingleObject( thread, 1000 );
+    ok( !res, "wait returned: %ld\n", res );
+
+    VirtualFree( target_ptr, 0, MEM_RELEASE );
+}
 #endif
 
 static void test_backtrace(void)
@@ -13033,6 +13252,7 @@ START_TEST(exception)
 
 #if defined(__x86_64__) || defined(__aarch64__)
     X(NtContinueEx);
+    X(__C_specific_handler);
 #endif
 
 #ifdef __x86_64__
@@ -13194,7 +13414,6 @@ START_TEST(exception)
 #elif defined(__x86_64__)
 
 #define X(f) p##f = (void*)GetProcAddress(hntdll, #f)
-    X(__C_specific_handler);
     X(RtlWow64GetThreadContext);
     X(RtlWow64SetThreadContext);
     X(RtlWow64GetCpuAreaInfo);
@@ -13232,9 +13451,11 @@ START_TEST(exception)
     test_brk();
     test_nested_exception();
     test_collided_unwind();
+    test___C_specific_handler();
     test_restore_context();
     test_mrs_currentel();
     test_misaligned();
+    test_set_live_context();
 
 #elif defined(__arm__)
 

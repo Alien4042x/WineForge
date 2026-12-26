@@ -283,9 +283,16 @@ extern struct domnode *domnode_get_previous_sibling(struct domnode *node);
 extern HRESULT domnode_get_attribute(const struct domnode *node, const WCHAR *name, struct domnode **attr);
 extern bool domnode_is_namespace_declaration(const struct domnode *node);
 extern HRESULT node_clone_domnode(struct domnode *, bool, struct domnode **);
-extern HRESULT parse_stream(ISequentialStream *stream, bool utf16, const struct domdoc_properties *properties,
-        struct domnode **tree);
 extern void dump_doc_refcounts(struct domnode *node);
+
+struct domparser_error
+{
+    HRESULT code;
+    BSTR src_text;
+};
+
+extern HRESULT parse_stream(ISequentialStream *stream, bool utf16, const struct domdoc_properties *properties,
+        struct domparser_error *error, struct domnode **tree);
 
 struct parsed_name
 {
@@ -576,7 +583,8 @@ static inline HRESULT return_var_false(VARIANT_BOOL *p)
     return S_FALSE;
 }
 
-extern HRESULT create_parse_error(LONG code, BSTR reason, IXMLDOMParseError **err);
+extern HRESULT create_parse_error(LONG code, const WCHAR *reason, const WCHAR *src_text,
+        IXMLDOMParseError **err);
 extern HRESULT SchemaCache_create(MSXML_VERSION, void**);
 extern HRESULT XMLDocument_create(void**);
 extern HRESULT SAXXMLReader_create(MSXML_VERSION, void**);
