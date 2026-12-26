@@ -90,6 +90,7 @@
 #include "winioctl.h"
 #include "winternl.h"
 #include "unix_private.h"
+#include "hedera_signature.h"
 #include "wine/list.h"
 #include "wine/debug.h"
 
@@ -2260,6 +2261,9 @@ DECLSPEC_EXPORT void __wine_main( int argc, char *argv[] )
     init_paths();
     if (!getenv( "WINELOADERNOEXEC" ) || argc <= 1) check_command_line( argc, argv );
     unsetenv( "WINELOADERNOEXEC" );
+
+    if (!verify_hedera_arm_runtime( wineloader, ntdll_dir ))
+        fatal_error( "Application could not be verified.\n" );
 
 #ifdef RLIMIT_NOFILE
     set_max_limit( RLIMIT_NOFILE );
