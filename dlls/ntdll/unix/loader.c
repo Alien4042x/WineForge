@@ -1037,6 +1037,220 @@ static NTSTATUS unwind_builtin_dll( void *args )
 #if defined(__APPLE__) && defined(__aarch64__)
 static char apple_x64_pe[PATH_MAX], apple_x64_unix[PATH_MAX];
 
+static WCHAR *trim_translator_field( WCHAR *field )
+{
+    WCHAR *end;
+
+    while (iswspace( *field )) field++;
+    end = field + wcslen( field );
+    while (end > field && iswspace( end[-1] )) *--end = 0;
+    return field;
+}
+
+enum translator_scope
+{
+    TRANSLATOR_NONE, TRANSLATOR_DEFAULT, TRANSLATOR_NAME, TRANSLATOR_PATH
+};
+
+struct translator_rules
+{
+    const WCHAR *image, *name;
+    const char *choice[TRANSLATOR_PATH + 1];
+};
+
+static enum translator_scope translator_match( const struct translator_rules *rules, WCHAR *entry )
+{
+    WCHAR *p;
+
+    for (p = entry; *p; ++p) if (*p == '/') *p = '\\';
+    if (!wcsicmp( entry, rules->name )) return TRANSLATOR_NAME;
+    if (!wcsicmp( entry, rules->image )) return TRANSLATOR_PATH;
+    return TRANSLATOR_NONE;
+}
+
+/* Box64 applies its own tuning after loading. Commit at the next header
+ * so even a trailing BOX64_ARCH scopes the Wine selector. */
+static void parse_translator_rc( struct translator_rules *rules, char *text )
+{
+    enum translator_scope scope = TRANSLATOR_NONE;
+    BOOL specific[TRANSLATOR_PATH + 1] = {0};
+    const char *choice = NULL;
+    enum { ANY_ARCH, THIS_ARCH, OTHER_ARCH } arch = ANY_ARCH;
+    char *raw, *comment;
+    WCHAR buf[1024], *line, *end, *value;
+    size_t len;
+
+    if (!strncmp( text, "\xef\xbb\xbf", 3 )) text += 3;
+    for (;;)
+    {
+        line = NULL;
+        if ((raw = strsep( &text, "\n" )))
+        {
+            if ((comment = strchr( raw, '#' ))) *comment = 0;
+            len = strlen( raw );
+            if (len < ARRAY_SIZE(buf))
+            {
+                buf[ntdll_umbstowcs( raw, len, buf, len )] = 0;
+                line = trim_translator_field( buf );
+            }
+        }
+        if (!line || *line == '[')
+        {
+            if (choice && arch != OTHER_ARCH && (arch == THIS_ARCH || !specific[scope]))
+            {
+                rules->choice[scope] = choice;
+                if (scope != TRANSLATOR_DEFAULT) specific[scope] = arch == THIS_ARCH;
+            }
+            if (!raw) break;
+            scope = TRANSLATOR_NONE;
+            choice = NULL;
+            arch = ANY_ARCH;
+            if (!line || !(end = wcschr( line, ']' )) || end[1]) continue;
+            *end = 0;
+            line = trim_translator_field( line + 1 );
+            scope = !wcscmp( line, u"*" ) ? TRANSLATOR_DEFAULT : translator_match( rules, line );
+        }
+        else if (scope && (value = wcschr( line, '=' )))
+        {
+            *value++ = 0;
+            line = trim_translator_field( line );
+            value = trim_translator_field( value );
+            if (!wcscmp( line, u"BOX64_ARCH" ))
+                arch = !*value ? ANY_ARCH : !wcsicmp( value, u"arm64" ) ? THIS_ARCH : OTHER_ARCH;
+            else if (!wcscmp( line, u"WINE_X64_APPLE" ))
+            {
+                if (!wcsicmp( value, u"yes" )) choice = "apple";
+                else if (!wcsicmp( value, u"no" )) choice = "box64ec";
+            }
+        }
+    }
+}
+
+static void read_translator_rc( struct translator_rules *rules, const char *path )
+{
+    struct stat st;
+    char *buf = NULL;
+    ssize_t n;
+    int fd;
+
+    /* A profile must never block the loader on a FIFO or allocate unbounded memory. */
+    if ((fd = open( path, O_RDONLY | O_CLOEXEC | O_NONBLOCK )) == -1)
+    {
+        if (errno != ENOENT) WARN( "cannot open %s: %s\n", path, strerror(errno) );
+        return;
+    }
+    if (fstat( fd, &st ) || !S_ISREG(st.st_mode) || st.st_size > 1024 * 1024)
+    {
+        WARN( "ignoring invalid or oversized profile %s\n", path );
+        goto done;
+    }
+    if (!st.st_size || !(buf = malloc( st.st_size + 1 ))) goto done;
+    do n = read( fd, buf, st.st_size ); while (n == -1 && errno == EINTR);
+    if (n != st.st_size || memchr( buf, 0, n ))
+    {
+        WARN( "incomplete or binary profile %s\n", path );
+        goto done;
+    }
+    buf[n] = 0;
+    parse_translator_rc( rules, buf );
+done:
+    free( buf );
+    close( fd );
+}
+
+static void load_translator_profiles( struct translator_rules *rules )
+{
+    static const WCHAR local_suffix[] = u"\\AppData\\Local";
+    const WCHAR *env, *profile = NULL, *local = NULL;
+    char *path, *dir = NULL;
+    WCHAR *dos;
+    size_t len;
+
+    if (home_dir && home_dir[0] == '/' &&
+        asprintf( &path, "%s/Library/Application Support/Box64/box64rc", home_dir ) != -1)
+    {
+        read_translator_rc( rules, path );
+        free( path );
+    }
+
+    /* Use the child's Windows profile, including CEF's filtered environment. */
+    for (env = peb->ProcessParameters->Environment; env && *env; env += wcslen( env ) + 1)
+    {
+        if (!wcsnicmp( env, u"USERPROFILE=", 12 )) profile = env + 12;
+        if (!wcsnicmp( env, u"LOCALAPPDATA=", 13 )) local = env + 13;
+    }
+    if (!profile || !*profile) profile = local;
+    if (!profile || (len = wcslen( profile )) < 3 || len > 32760 || profile[1] != ':') return;
+    if (!(dos = malloc( (len + 1) * sizeof(WCHAR) ))) return;
+    for (size_t i = 0; i <= len; ++i) dos[i] = profile[i] == '/' ? '\\' : profile[i];
+    if (dos[2] != '\\') goto done;
+    if (profile == local)
+    {
+        while (len && dos[len - 1] == '\\') len--;
+        if (len <= ARRAY_SIZE(local_suffix) - 1) goto done;
+        len -= ARRAY_SIZE(local_suffix) - 1;
+        if (wcsnicmp( dos + len, local_suffix, ARRAY_SIZE(local_suffix) - 1 )) goto done;
+        dos[len] = 0;
+    }
+    if (!ntdll_get_unix_file_name( dos, &dir, FILE_OPEN ) &&
+        asprintf( &path, "%s/.box64rc", dir ) != -1)
+    {
+        read_translator_rc( rules, path );
+        free( path );
+    }
+done:
+    free( dir );
+    free( dos );
+}
+
+static const char *translator_override( struct translator_rules *matches )
+{
+    const char *rules = getenv( "WINE_X64_TRANSLATOR_OVERRIDES" );
+    enum translator_scope scope;
+    WCHAR *buffer, *entry, *next, *value;
+    size_t len;
+
+    if (!rules || !*rules) return NULL;
+    len = strlen( rules );
+    if (!(buffer = malloc( (len + 1) * sizeof(WCHAR) ))) return NULL;
+    buffer[ntdll_umbstowcs( rules, len, buffer, len )] = 0;
+    for (entry = buffer; entry; entry = next)
+    {
+        next = wcschr( entry, ';' );
+        if (next) *next++ = 0;
+        if (!(value = wcsrchr( entry, '=' ))) continue;
+        *value++ = 0;
+        entry = trim_translator_field( entry );
+        value = trim_translator_field( value );
+        if (!*entry) continue;
+        if (!(scope = translator_match( matches, entry ))) continue;
+        if (!wcsicmp( value, u"box64ec" )) matches->choice[scope] = "box64ec";
+        else if (!wcsicmp( value, u"apple" )) matches->choice[scope] = "apple";
+    }
+    free( buffer );
+    return matches->choice[TRANSLATOR_PATH] ? matches->choice[TRANSLATOR_PATH] : matches->choice[TRANSLATOR_NAME];
+}
+
+/* Never export the result. Each child checks its own mapped executable. */
+static const char *x64_translator_for_image( const WCHAR *image, const char *fallback )
+{
+    struct translator_rules rules = { .image = image };
+    const char *choice;
+
+    if (!image) return fallback;
+    rules.name = wcsrchr( image, '\\' );
+    rules.name = rules.name ? rules.name + 1 : image;
+    if (!(choice = translator_override( &rules )))
+    {
+        load_translator_profiles( &rules );
+        choice = rules.choice[TRANSLATOR_PATH];
+        if (!choice) choice = rules.choice[TRANSLATOR_NAME];
+        if (!choice) choice = rules.choice[TRANSLATOR_DEFAULT];
+    }
+    if (choice) TRACE( "x64 translator for %s: %s\n", debugstr_w(image), choice );
+    return choice ? choice : fallback;
+}
+
 static BOOL apple_x64_file( char *path, const char *root, const char *file )
 {
     struct stat st;
@@ -1056,6 +1270,7 @@ static NTSTATUS unixcall_arm64ec_provider( void *args )
     size_t i, n, start = ARRAY_SIZE(prefix) - 1;
 
     if (!is_arm64ec() || !params) return STATUS_INVALID_PARAMETER;
+    if (main_wargv) choice = x64_translator_for_image( main_wargv[0], choice );
     if (!choice || !choice[0]) return STATUS_SUCCESS;  /* preserve the registry default */
     if (!strcmp( choice, "box64ec" ))
     {
