@@ -1,6 +1,6 @@
 /* WineForge-Internal: arm64/fidelityfx-providers-v1.
- * Resolve only the requested mode here. The original provider need not
- * exist until a game actually loads its own DLL. */
+ * Resolve the requested mode only. Provider selection depends on the
+ * mapped DX12 DLL, and DXGI routing on the renderer import chain. */
 
 unsigned int wineforge_fidelityfx_mode;
 
@@ -20,51 +20,6 @@ static BOOL fidelityfx_path( const WCHAR *path )
         }
         else if (*p < ' ' || *p == ':' || *p == '/' || *p == '|' || *p == '*' || *p == '?') return FALSE;
     }
-}
-
-static BOOL fidelityfx_game( const WCHAR *path )
-{
-    static const WCHAR *const excluded[] =
-    {
-        u"steam.exe", u"steamservice.exe", u"steamwebhelper.exe", u"gameoverlayui.exe",
-        u"gameoverlayui64.exe", u"iscriptevaluator.exe", u"msiexec.exe", u"rundll32.exe",
-        u"cmd.exe", u"start.exe", u"explorer.exe", u"upc.exe", u"uplay.exe",
-        u"ubisoftconnect.exe", u"eadesktop.exe", u"origin.exe", u"socialclubhelper.exe",
-        u"services.exe", u"winedevice.exe", u"wineboot.exe", u"conhost.exe", u"winecfg.exe",
-        u"svchost.exe", u"plugplay.exe", u"rpcss.exe", u"taskhost.exe", u"reg.exe",
-        u"regedit.exe", u"regsvr32.exe", u"winebrowser.exe", u"powershell.exe", u"werfault.exe",
-        u"battle.net.exe", u"agent.exe", u"eabackgroundservice.exe", u"ealink.exe",
-        u"galaxyclient.exe", u"galaxyclientservice.exe", u"galaxycommunication.exe",
-        u"uplaywebcore.exe", u"steamerrorreporter64.exe", u"gamebar.exe", u"notproton.exe"
-    };
-    static const WCHAR *const tools[] =
-    {
-        u"launcher", u"helper", u"webview", u"overlay", u"steamerrorreporter", u"crashreport",
-        u"setup", u"install", u"unins", u"vcredist", u"vc_redist", u"prereq",
-        u"redist", u"updater", u"easyanticheat", u"crashpad", u"crashhandler", u"battle.net", u"epicweb"
-    };
-    static const WCHAR *const folders[] =
-    {
-        u"_commonredist\\", u"redist\\", u"redistributables\\", u"prerequisites\\",
-        u"prereq\\", u"installers\\", u"support\\"
-    };
-    const WCHAR *p, *name = path;
-    size_t i, len;
-
-    while ((p = wcschr( name, '\\' )))
-    {
-        for (i = 0; i < ARRAY_SIZE(folders); ++i)
-            if (!wcsnicmp( name, folders[i], wcslen( folders[i] ) )) return FALSE;
-        name = p + 1;
-    }
-    len = wcslen( name );
-    if (len <= 4 || wcsicmp( name + len - 4, u".exe" )) return FALSE;
-    for (i = 0; i < ARRAY_SIZE(excluded); ++i)
-        if (!wcsicmp( name, excluded[i] )) return FALSE;
-    for (p = name; *p; ++p)
-        for (i = 0; i < ARRAY_SIZE(tools); ++i)
-            if (!wcsnicmp( p, tools[i], wcslen( tools[i] ) )) return FALSE;
-    return TRUE;
 }
 
 static BOOL fidelityfx_id( const WCHAR *id )
@@ -168,14 +123,15 @@ static void init_fidelityfx( const UNICODE_STRING *nt_name, WCHAR **env, SIZE_T 
         if (value && *value) goto done;
     }
 
-    if ((!managed || table) && !is_prefix_bootstrap && is_arm64ec() && len &&
+    if ((!managed || table) && !is_prefix_bootstrap && is_arm64ec() &&
+        !(main_image_info.ImageCharacteristics & IMAGE_FILE_DLL) && len &&
         !(nt_name->Length % sizeof(WCHAR)) && fidelityfx_d3dmetal( *env, length ) &&
         (image = malloc( (len + 1) * sizeof(WCHAR) )))
     {
         memcpy( image, nt_name->Buffer, nt_name->Length );
         image[len] = 0;
         path = !wcsncmp( image, u"\\??\\", 4 ) ? image + 4 : image;
-        if (wcslen( image ) == len && fidelityfx_path( path ) && fidelityfx_game( path ))
+        if (wcslen( image ) == len && fidelityfx_path( path ))
         {
             if (!table) wineforge_fidelityfx_mode = requested;
             else if (wcslen( table ) <= 32766 && (copy = get_env_var( *env, length, key, ARRAY_SIZE(key) - 1 )))
