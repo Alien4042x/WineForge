@@ -618,6 +618,10 @@ enum loadorder
     LO_DEFAULT          /* nothing specified, use default strategy */
 };
 
+/* WineForge-Internal: arm64/fidelityfx-providers-v1. */
+#if defined(__APPLE__) && defined(__aarch64__)
+extern unsigned int wineforge_fidelityfx_mode;
+#endif
 extern void set_load_order_app_name( const WCHAR *app_name );
 extern enum loadorder get_load_order( const UNICODE_STRING *nt_name, BOOL is_system_dir,
                                       const struct pe_mapping_info *pe_mapping );

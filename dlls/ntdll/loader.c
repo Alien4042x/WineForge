@@ -1527,6 +1527,17 @@ static NTSTATUS fixup_imports_ilonly( WINE_MODREF *wm, LPCWSTR load_path, void *
 }
 
 
+#ifdef __arm64ec__
+/* The loader lock serializes fixups, including nested imports. */
+static struct fg_import_scope
+{
+    const struct fg_import_scope *parent;
+    WINE_MODREF *module;
+    const IMAGE_IMPORT_DESCRIPTOR *imports;
+    int count;
+} const *fg_imports;
+#endif
+
 /****************************************************************
  *       fixup_imports
  *
@@ -1542,6 +1553,10 @@ static NTSTATUS fixup_imports( WINE_MODREF *wm, LPCWSTR load_path )
     DWORD size;
     NTSTATUS status;
     ULONG_PTR cookie;
+
+#ifdef __arm64ec__
+    struct fg_import_scope scope;
+#endif
 
     if (!(wm->ldr.Flags & LDR_DONT_RESOLVE_REFS)) return STATUS_SUCCESS;  /* already done */
     wm->ldr.Flags &= ~LDR_DONT_RESOLVE_REFS;
@@ -1564,6 +1579,10 @@ static NTSTATUS fixup_imports( WINE_MODREF *wm, LPCWSTR load_path )
      * added to the modref list of the process.
      */
     status = STATUS_SUCCESS;
+#ifdef __arm64ec__
+    scope = (struct fg_import_scope){ fg_imports, wm, imports, nb_imports };
+    fg_imports = &scope;
+#endif
     for (i = 0; i < nb_imports; i++)
     {
         dep_after = wm->ldr.DdagNode->Dependencies.Tail;
@@ -1572,6 +1591,9 @@ static NTSTATUS fixup_imports( WINE_MODREF *wm, LPCWSTR load_path )
         else if (imp && imp->ldr.DdagNode != node_ntdll && imp->ldr.DdagNode != node_kernel32)
             add_module_dependency_after( wm->ldr.DdagNode, imp->ldr.DdagNode, dep_after );
     }
+#ifdef __arm64ec__
+    fg_imports = scope.parent;
+#endif
     if (wm->ldr.ActivationContext) RtlDeactivateActivationContext( 0, cookie );
     return status;
 }
@@ -3395,6 +3417,8 @@ done:
 }
 
 #ifdef __arm64ec__
+#include "amdfsr4_proxy.h"
+
 static const WCHAR dxgi_system_path[] = L"\\??\\C:\\windows\\system32\\dxgi.dll";
 
 /* The Windows overlay loads into the rendering process, whose executable
@@ -3547,6 +3571,10 @@ static NTSTATUS find_dll_file( const WCHAR *load_path, const WCHAR *libname, UNI
     /* Win 7/2008R2 and up seem to re-enable WoW64 FS redirection when loading libraries */
     RtlWow64EnableFsRedirectionEx( 0, &wow64_old_value );
 
+#ifdef __arm64ec__
+    if (!wcsicmp( libname, L"dxgi.dll" ) &&
+        !(status = open_process_dxgi_proxy( nt_name, pwm, mapping, image_info, id ))) goto done;
+#endif
 #if defined(__arm64ec__) || defined(__i386__)
     if (!contains_path( libname ) &&
         (status = open_graphics_runtime_alias( libname, nt_name, pwm, mapping,

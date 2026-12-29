@@ -963,6 +963,11 @@ static void set_env_var( WCHAR **env, SIZE_T *pos, SIZE_T *size,
     *pos += namelen + len + 2;
 }
 
+/* WineForge-Internal: arm64/fidelityfx-providers-v1. */
+#if defined(__APPLE__) && defined(__aarch64__)
+#include "fidelityfx.h"
+#endif
+
 static void append_envW( WCHAR **env, SIZE_T *pos, SIZE_T *size, const char *name, const WCHAR *value )
 {
     WCHAR nameW[32];
@@ -2017,6 +2022,9 @@ static RTL_USER_PROCESS_PARAMETERS *build_initial_params(void)
         data->filesys_redir = FALSE;
     }
 
+#if defined(__APPLE__) && defined(__aarch64__)
+    init_fidelityfx( &nt_name, &env, &env_pos, &env_size );
+#endif
     virtual_alloc_first_teb();
 
     main_wargv = build_wargv( get_dos_path( nt_name.Buffer ));
@@ -2131,6 +2139,9 @@ void init_startup_info(void)
         NtTerminateProcess( GetCurrentProcess(), status );
     }
 
+#if defined(__APPLE__) && defined(__aarch64__)
+    init_fidelityfx( &nt_name, &env, &env_pos, &env_size );
+#endif
     virtual_alloc_first_teb();
 
     /* The Unix loader's argv was parsed from the original Windows command line. */

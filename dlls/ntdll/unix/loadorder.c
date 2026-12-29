@@ -488,6 +488,43 @@ void set_load_order_app_name( const WCHAR *app_name )
 }
 
 
+#if defined(__APPLE__) && defined(__aarch64__)
+/* WineForge-Internal: arm64/fidelityfx-providers-v1.
+ * basename has no extension and its preceding separator was overwritten
+ * for wildcard matching. Inspect the original counted NT path instead. */
+static enum loadorder fidelityfx_order( const UNICODE_STRING *nt_name, const WCHAR *basename,
+                                       BOOL system_dir, const struct pe_mapping_info *mapping )
+{
+    const WCHAR *path = nt_name->Buffer;
+    size_t i, start, len = nt_name->Length / sizeof(WCHAR);
+    BOOL fg, upscaler;
+
+    if (*basename != 'a' && *basename != 'A') return LO_INVALID;
+    if (!system_dir && (!mapping || mapping->image.wine_builtin || mapping->image.wine_fakedll))
+        return LO_INVALID;
+    if (len <= 4 || wcsnicmp( path + len - 4, u".dll", 4 )) return LO_INVALID;
+    fg = !wcsicmp( basename, u"amd_fidelityfx_framegeneration_dx12" );
+    upscaler = !wcsicmp( basename, u"amd_fidelityfx_upscaler_dx12" );
+    if (!fg && !upscaler && wcsicmp( basename, u"amd_fidelityfx_loader_dx12" )) return LO_INVALID;
+    /* Wineboot can expose an adapter even when the game has no provider.
+     * Native-only rejects a system builtin but keeps a real system file.
+     * Do not let version heuristics override a disabled game provider. */
+    if (system_dir || !wineforge_fidelityfx_mode || mapping->image.machine != IMAGE_FILE_MACHINE_AMD64 ||
+        (fg && wineforge_fidelityfx_mode == 1) || (upscaler && wineforge_fidelityfx_mode == 3))
+        return LO_NATIVE;
+    for (i = start = 0; i < len; ++i)
+    {
+        if (path[i] != '\\' && path[i] != '/') continue;
+        if ((i - start == ARRAY_SIZE(u"fg-4.0.2") - 1 && !wcsnicmp( path + start, u"fg-4.0.2", i - start )) ||
+            (i - start == ARRAY_SIZE(u".hedera-fsr4") - 1 && !wcsnicmp( path + start, u".hedera-fsr4", i - start )))
+            return LO_NATIVE;
+        start = i + 1;
+    }
+    TRACE( "automatic FidelityFX provider %s\n", debugstr_us(nt_name) );
+    return LO_BUILTIN_NATIVE;
+}
+#endif
+
 /***************************************************************************
  *	get_load_order   (internal)
  *
@@ -526,6 +563,11 @@ enum loadorder get_load_order( const UNICODE_STRING *nt_name, BOOL is_system_dir
     if ((ret = get_load_order_value( std_key, app_key, basename-1 )) != LO_INVALID)
         goto done;
 
+#if defined(__APPLE__) && defined(__aarch64__)
+    if (is_system_dir && (ret = fidelityfx_order( nt_name, basename, TRUE, pe_mapping )) != LO_INVALID)
+        goto done;
+#endif
+
     /* now some heuristics for explicit paths */
     if (!is_system_dir)
     {
@@ -539,6 +581,9 @@ enum loadorder get_load_order( const UNICODE_STRING *nt_name, BOOL is_system_dir
             TRACE( "got main exe default %s for %s\n", debugstr_loadorder(ret), debugstr_us(nt_name) );
             goto done;
         }
+#if defined(__APPLE__) && defined(__aarch64__)
+        if ((ret = fidelityfx_order( nt_name, basename, FALSE, pe_mapping )) != LO_INVALID) goto done;
+#endif
         ret = version_heuristics( nt_name, pe_mapping );
         if (ret != LO_INVALID) goto done;
     }
