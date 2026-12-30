@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 #include <atomic>
-// Private, single-device Cube adapter. The shader cache validates every
-// translation before enabling these interfaces. No other Wine app sees them.
+// The shader cache validates each translation before enabling the
+// single-device interfaces in this process.
 // ABI reference: GE-Proton wine-wayland patches 0035, 0036 and 0219.
 namespace cube402 {
 inline std::atomic<bool> ready{false};
@@ -10,7 +10,7 @@ constexpr GUID factoryId{0x014937ec,0x9288,0x446f,{0xa9,0xac,0xd7,0x5a,0x8e,0x3a
 constexpr GUID deviceId{0xf714e11a,0xb54e,0x4e0f,{0xab,0xc5,0xdf,0x58,0xb1,0x81,0x33,0xd1}};
 constexpr GUID intrinsicsId{0xba019d53,0xccab,0x4cbd,{0xb5,0x6a,0x72,0x30,0xed,0x43,0x30,0xad}};
 
-// Immutable objects with module lifetime, used only while this private DLL is loaded.
+// Immutable objects with module lifetime, used only while this DLL is loaded.
 template<const GUID& Id> struct Root: IUnknown {
  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id,void** out) override {
     if(!out)return E_POINTER;
@@ -76,7 +76,7 @@ struct Factory: Root<factoryId> {
  }
 };
 }
-extern "C" __declspec(dllexport) BOOL WINAPI WfCubeEnableTranslatedFp8(){
+extern "C" ADAPTER_EXPORT BOOL WINAPI WfCubeEnableTranslatedFp8(){
  OSVERSIONINFOW os{};os.dwOSVersionInfoSize=sizeof(os);
  auto read=reinterpret_cast<LONG(WINAPI*)(OSVERSIONINFOW*)>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"),"RtlGetVersion"));
  if(!read||read(&os)||os.dwBuildNumber<22000)return FALSE;

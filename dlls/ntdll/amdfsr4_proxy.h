@@ -2,37 +2,119 @@
  * Opt in to the installed FG package for bare DXGI imports. Explicit
  * compatibility overrides and absolute backend paths keep their old route. */
 
-/* Inspect only the active import chain. A renderer may live in a DLL
- * and its D3D12 dependency can request DXGI before the renderer does.
- * A separate FG or swapchain import leaves presentation with the game. */
-static BOOL fg_renderer_imports( const struct fg_import_scope *scope )
+struct fg_dependencies
+{
+    BOOL dxgi, d3d12, fsr;
+};
+
+/* A separate AMD FG or swapchain import vetoes the adapter, including
+ * when the game will only bind that provider after creating its factory. */
+static BOOL fg_note_dependency( const WINE_MODREF *wm, DWORD rva, struct fg_dependencies *deps )
+{
+    const char *name;
+
+    if (!rva || rva >= wm->ldr.SizeOfImage) return FALSE;
+    name = get_rva( wm->ldr.DllBase, rva );
+    if (!memchr( name, 0, min( wm->ldr.SizeOfImage - rva, 256 ))) return FALSE;
+    if (!_stricmp( name, "amd_fidelityfx_framegeneration_dx12.dll" ) ||
+        !_stricmp( name, "amd_fidelityfx_framegeneration_swapchain_dx12.dll" )) return FALSE;
+    if (!_stricmp( name, "dxgi.dll" )) deps->dxgi = TRUE;
+    else if (!_stricmp( name, "d3d12.dll" )) deps->d3d12 = TRUE;
+    else if (!_stricmp( name, "amd_fidelityfx_loader_dx12.dll" ) ||
+             !_stricmp( name, "amd_fidelityfx_upscaler_dx12.dll" )) deps->fsr = TRUE;
+    return TRUE;
+}
+
+/* Inspect only PE metadata. Never resolve a delay thunk or load a library
+ * while deciding which DXGI to bind. Unknown layouts keep the backend. */
+static BOOL fg_delay_dependencies( const WINE_MODREF *wm, struct fg_dependencies *deps )
+{
+    const IMAGE_DELAYLOAD_DESCRIPTOR *table;
+    ULONG size, i;
+    ULONG_PTR offset;
+
+    table = RtlImageDirectoryEntryToData( wm->ldr.DllBase, TRUE, IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT, &size );
+    if (!table) return TRUE;
+    offset = (ULONG_PTR)table - (ULONG_PTR)wm->ldr.DllBase;
+    if (offset >= wm->ldr.SizeOfImage || size > wm->ldr.SizeOfImage - offset ||
+        size % sizeof(*table) || size / sizeof(*table) > 1024) return FALSE;
+    for (i = 0; i < size / sizeof(*table); ++i)
+    {
+        static const IMAGE_DELAYLOAD_DESCRIPTOR end;
+
+        if (!table[i].DllNameRVA) return !memcmp( table + i, &end, sizeof(end) );
+        if (table[i].Attributes.AllAttributes != 1 || !table[i].ImportAddressTableRVA ||
+            !table[i].ImportNameTableRVA ||
+            table[i].ImportAddressTableRVA >= wm->ldr.SizeOfImage ||
+            table[i].ImportNameTableRVA >= wm->ldr.SizeOfImage ||
+            !fg_note_dependency( wm, table[i].DllNameRVA, deps )) return FALSE;
+    }
+    return FALSE;
+}
+
+/* Some engines preload graphics plugins before loading the renderer.
+ * A plugin's first DXGI import can bind the backend for the whole process.
+ * Only accept both Wine FidelityFX providers from that plugin's directory. */
+static BOOL fg_preloaded_sibling( const WINE_MODREF *wm, const WCHAR *name )
+{
+    const WINE_MODREF *other = find_basename_module( name );
+    UNICODE_STRING a = wm->ldr.FullDllName, b;
+
+    if (!other || !(other->ldr.Flags & LDR_WINE_INTERNAL) ||
+        !(other->ldr.Flags & LDR_PROCESS_ATTACHED)) return FALSE;
+    b = other->ldr.FullDllName;
+    if (a.Length <= wm->ldr.BaseDllName.Length || b.Length <= other->ldr.BaseDllName.Length)
+        return FALSE;
+    a.Length -= wm->ldr.BaseDllName.Length;
+    b.Length -= other->ldr.BaseDllName.Length;
+    return RtlEqualUnicodeString( &a, &b, TRUE );
+}
+
+static BOOL fg_preloaded_pair( const WINE_MODREF *wm )
+{
+    return fg_preloaded_sibling( wm, L"amd_fidelityfx_loader_dx12.dll" ) &&
+           fg_preloaded_sibling( wm, L"amd_fidelityfx_upscaler_dx12.dll" ) &&
+           !find_basename_module( L"amd_fidelityfx_framegeneration_dx12.dll" ) &&
+           !find_basename_module( L"amd_fidelityfx_framegeneration_swapchain_dx12.dll" );
+}
+
+/* A renderer may live in a DLL and its D3D12 dependency may import DXGI
+ * first. Never combine unrelated modules to manufacture a renderer. */
+static BOOL fg_check_imports( const struct fg_import_scope *scope )
 {
     BOOL renderer = FALSE;
 
     for (; scope; scope = scope->parent)
     {
-        BOOL dxgi = FALSE, d3d12 = FALSE, fsr = FALSE;
+        struct fg_dependencies deps = {0};
         const WINE_MODREF *wm = scope->module;
+        BOOL early_dxgi;
         int i;
 
         if (wm->system || (wm->ldr.Flags & LDR_WINE_INTERNAL)) continue;
         for (i = 0; i < scope->count; i++)
-        {
-            DWORD rva = scope->imports[i].Name;
-            const char *name;
-
-            if (!rva || rva >= wm->ldr.SizeOfImage) return FALSE;
-            name = get_rva( wm->ldr.DllBase, rva );
-            if (!memchr( name, 0, min( wm->ldr.SizeOfImage - rva, 256 ))) continue;
-            if (!_stricmp( name, "amd_fidelityfx_framegeneration_dx12.dll" ) ||
-                !_stricmp( name, "amd_fidelityfx_framegeneration_swapchain_dx12.dll" )) return FALSE;
-            if (!_stricmp( name, "dxgi.dll" )) dxgi = TRUE;
-            else if (!_stricmp( name, "d3d12.dll" )) d3d12 = TRUE;
-            else if (!_stricmp( name, "amd_fidelityfx_loader_dx12.dll" ) ||
-                     !_stricmp( name, "amd_fidelityfx_upscaler_dx12.dll" )) fsr = TRUE;
-        }
-        if (dxgi && d3d12 && fsr) renderer = TRUE;
+            if (!fg_note_dependency( wm, scope->imports[i].Name, &deps )) return FALSE;
+        early_dxgi = deps.dxgi && !deps.d3d12;
+        if (!fg_delay_dependencies( wm, &deps )) return FALSE;
+        if (deps.dxgi && deps.d3d12 && (deps.fsr || (early_dxgi && fg_preloaded_pair( wm ))))
+            renderer = TRUE;
     }
+    return renderer;
+}
+
+static BOOL fg_renderer_imports( const struct fg_import_scope *scope )
+{
+    BOOL renderer;
+
+    __TRY
+    {
+        renderer = fg_check_imports( scope );
+    }
+    __EXCEPT_PAGE_FAULT
+    {
+        return FALSE;
+    }
+    __ENDTRY
     return renderer;
 }
 

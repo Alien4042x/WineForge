@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# WineForge-Internal: amd-frame-generation.
+MODULE       = amdxc64.dll
+ENABLE_ARCHS = x86_64 aarch64 arm64ec
+IMPORTS      = uuid
+EXTRADLLFLAGS = -Wb,--prefer-native
+adapter_EXTRADEFS = -std=c++17 -fno-exceptions -fno-rtti
+
+SOURCES = \
+	adapter.cpp
