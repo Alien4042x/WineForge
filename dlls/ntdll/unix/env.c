@@ -1898,6 +1898,11 @@ static void *build_wow64_parameters( const RTL_USER_PROCESS_PARAMETERS *params )
 }
 
 
+#if defined(__APPLE__) && defined(__aarch64__)
+/* WineForge-Internal: arm64/sgsr-xess-v1. */
+#include "sgsr/unix/settings.h"
+#endif
+
 /*************************************************************************
  *		init_peb
  */
@@ -1914,6 +1919,9 @@ static void init_peb( RTL_USER_PROCESS_PARAMETERS *params )
     peb->ImageSubSystemMajorVersion = main_image_info.MajorSubsystemVersion;
     peb->ImageSubSystemMinorVersion = main_image_info.MinorSubsystemVersion;
     peb->SessionId                  = session_id;
+#if defined(__APPLE__) && defined(__aarch64__)
+    init_sgsr( params );
+#endif
 
     if (wow_peb)
     {

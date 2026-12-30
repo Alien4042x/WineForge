@@ -418,6 +418,11 @@ static enum loadorder get_load_order_value( HANDLE std_key, HANDLE app_key, WCHA
 }
 
 
+#if defined(__APPLE__) && defined(__aarch64__)
+/* WineForge-Internal: arm64/sgsr-xess-v1. */
+#include "sgsr/unix/provider.h"
+#endif
+
 /***********************************************************************
  *           version_heuristics
  *
@@ -442,6 +447,9 @@ static enum loadorder version_heuristics( const UNICODE_STRING *nt_name,
 
     if (!pe_mapping) return LO_INVALID;
     if (pe_mapping->image.wine_builtin || pe_mapping->image.wine_fakedll) return LO_INVALID;
+#if defined(__APPLE__) && defined(__aarch64__)
+    if (sgsr_provider( pe_mapping )) return LO_DEFAULT;
+#endif
     if (!pe_mapping->version_len)
     {
         TRACE( "preferring native with no version for %s\n", debugstr_us( nt_name ));

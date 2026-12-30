@@ -1599,6 +1599,11 @@ done:
 }
 
 
+#if defined(__APPLE__) && defined(__aarch64__)
+/* WineForge-Internal: arm64/sgsr-xess-v1. */
+#include "sgsr/unix/builtin.h"
+#endif
+
 /***********************************************************************
  *           load_builtin
  *
@@ -1640,6 +1645,14 @@ NTSTATUS load_builtin( struct pe_mapping_info *pe_mapping, USHORT machine,
         /* but make sure we load from the aarch64 builtin directory */
         search_machine = IMAGE_FILE_MACHINE_ARM64;
     }
+#if defined(__APPLE__) && defined(__aarch64__)
+    if (!is_system_dir && loadorder == LO_DEFAULT)
+    {
+        const char *name = sgsr_provider( pe_mapping );
+        if (name) return load_sgsr_builtin( name, pe_mapping, machine, info, module, size,
+                                            limit_low, limit_high, offset );
+    }
+#endif
 
     switch (loadorder)
     {

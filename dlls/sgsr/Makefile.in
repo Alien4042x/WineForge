@@ -1,0 +1,28 @@
+# WineForge-Internal: arm64/sgsr-xess-v1.
+# Optional prebuilt package. Wine and its loader build without it.
+ifeq ($(host_cpu)-$(host_vendor),aarch64-apple)
+ifneq ($(strip $(SGSR_PACKAGE)),)
+sgsr_lib := $(SGSR_PACKAGE)/lib/wine/sgsr
+sgsr_dest := $(DESTDIR)$(libdir)/wine/sgsr
+sgsr_files := libxess.dll libxess_dx11.dll LICENSE
+
+all: dlls/sgsr/check
+install install-lib:: dlls/sgsr/install
+uninstall:: dlls/sgsr/uninstall
+
+.PHONY: dlls/sgsr/check dlls/sgsr/install dlls/sgsr/uninstall
+dlls/sgsr/check:
+	@for file in $(sgsr_files); do \
+	    test -s "$(sgsr_lib)/$$file" || { echo "Missing SGSR package file: $$file" >&2; exit 1; }; \
+	done
+	@test -s "$(SGSR_PACKAGE)/bin/sgsr" || { echo "Missing SGSR package command" >&2; exit 1; }
+
+dlls/sgsr/install: dlls/sgsr/check
+	install -d "$(sgsr_dest)" "$(DESTDIR)$(bindir)"
+	install -m 644 $(foreach file,$(sgsr_files),"$(sgsr_lib)/$(file)") "$(sgsr_dest)/"
+	install -m 755 "$(SGSR_PACKAGE)/bin/sgsr" "$(DESTDIR)$(bindir)/sgsr"
+
+dlls/sgsr/uninstall:
+	rm -f $(foreach file,$(sgsr_files),"$(sgsr_dest)/$(file)") "$(DESTDIR)$(bindir)/sgsr"
+endif
+endif
