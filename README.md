@@ -113,8 +113,6 @@ wine-12.0-rc2 (Hedera 0.7)
 
 Wine uses the x64 translator registered in the bottle unless you set `WINE_X64_TRANSLATOR` to `box64ec` or `apple`. For Apple CrossArchitecture, point `CROSSARCH_RUNTIME_DIR` at the absolute path to the toolkit’s `redist/lib` directory. Choosing D3DMetal alone leaves the CPU translator unchanged.
 
-The [ARM64EC dispatcher](dlls/ntdll/crossarchitecture.c) and [Darwin suspend handler](dlls/ntdll/unix/crossarchitecture.c) handle interrupted XMM restores and keep AVX state separate from the suspend flag on a recognized CrossArchitecture build. The [context probes](https://github.com/Alien4042x/hedera-patches/tree/main/scripts/crossarchitecture) exercise this path without running a game or Steam.
-
 `BOX64_*` settings and `.box64rc` profiles apply to Box64EC and WowBox64. Apple CrossArchitecture ignores them. A 32-bit process still uses WowBox64 when you select Apple for x64.
 
 ## Graphics Backends
