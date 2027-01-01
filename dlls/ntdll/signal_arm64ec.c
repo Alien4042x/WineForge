@@ -32,6 +32,7 @@
 #include "wine/list.h"
 #include "ntdll_misc.h"
 #include "unwind.h"
+#include "crossarchitecture.h"
 #include "wine/debug.h"
 #include "ntsyscalls.h"
 
@@ -46,6 +47,10 @@ struct xcontext
 };
 
 C_ASSERT( sizeof(struct xcontext) == 0x670 );
+
+/* WineForge-Internal: arm64ec/crossarchitecture-resume. */
+C_ASSERT( offsetof(CHPE_V2_CPU_AREA_INFO, EmulatorDataInline) + sizeof(struct xcontext) <= CA_FRAME_OFFSET );
+static ULONG_PTR crossarch_restore;
 
 /* xtajit64.dll functions */
 static void     (WINAPI *pBTCpu64FlushInstructionCache)(const void*,SIZE_T);
@@ -242,6 +247,7 @@ NTSTATUS arm64ec_process_init( HMODULE module )
         status = create_cross_process_work_list( info );
     }
     if (!status && pThreadInit) status = pThreadInit();
+    if (!status) crossarch_restore = crossarch_init( module, (ULONG_PTR)pBeginSimulation );
     leave_syscall_callback();
     __os_arm64x_check_call = arm64x_check_call;
     __os_arm64x_check_icall = arm64x_check_call;
@@ -1292,9 +1298,8 @@ NTSTATUS call_seh_handlers( EXCEPTION_RECORD *rec, CONTEXT *orig_context )
 }
 
 
-static void init_xcontext( struct xcontext *ctx, ARM64_NT_CONTEXT *arm_ctx )
+static void init_xcontext_with_state( struct xcontext *ctx, ARM64_NT_CONTEXT *arm_ctx, XSTATE *xs )
 {
-    XSTATE *xs = (XSTATE *)(((ULONG_PTR)ctx->xs + 63) & ~63ull);
 
     ctx->c_ex.Legacy.Length = sizeof(CONTEXT);
     ctx->c_ex.Legacy.Offset = -(LONG)sizeof(CONTEXT);
@@ -1310,15 +1315,27 @@ static void init_xcontext( struct xcontext *ctx, ARM64_NT_CONTEXT *arm_ctx )
     context_arm_to_x64( &ctx->c, arm_ctx, CONTEXT_AMD64_FULL | CONTEXT_AMD64_XSTATE );
 }
 
+static void init_xcontext( struct xcontext *ctx, ARM64_NT_CONTEXT *arm_ctx )
+{
+    init_xcontext_with_state( ctx, arm_ctx, (XSTATE *)(((ULONG_PTR)ctx->xs + 63) & ~63ull) );
+}
+
 
 /*******************************************************************
  *		KiUserEmulationDispatcher (NTDLL.@)
  */
 void dispatch_emulation( ARM64_NT_CONTEXT *arm_ctx )
 {
-    struct xcontext *context = (void *)get_arm64ec_cpu_area()->ContextAmd64;
+    CHPE_V2_CPU_AREA_INFO *area = get_arm64ec_cpu_area();
+    struct xcontext *context = (void *)area->ContextAmd64;
+    struct crossarch_frame *saved = crossarch_restore ? crossarch_frame_for( area ) : NULL;
 
-    init_xcontext( context, arm_ctx );
+    if (saved)
+    {
+        init_xcontext_with_state( context, arm_ctx, &saved->xstate );
+        crossarch_capture( saved, &context->c, crossarch_restore );
+    }
+    else init_xcontext( context, arm_ctx );
     pBeginSimulation();
 }
 __ASM_GLOBAL_FUNC( "#KiUserEmulationDispatcher",

@@ -18,6 +18,7 @@ SOURCES = \
 	actctx.c \
 	alpc.c \
 	atom.c \
+	crossarchitecture.c \
 	crypt.c \
 	debugbuffer.c \
 	env.c \
@@ -52,6 +53,7 @@ SOURCES = \
 	threadpool.c \
 	time.c \
 	unix/alpc.c \
+	unix/crossarchitecture.c \
 	unix/debug.c \
 	unix/env.c \
 	unix/file.c \

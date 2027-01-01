@@ -68,6 +68,9 @@ WINE_DEFAULT_DEBUG_CHANNEL(seh);
 #include "dwarf.h"
 
 #include "signal_arm64_darwin.h"
+#if defined(__APPLE__) && defined(__WINE_DARWIN_CUSTOM_X18)
+#include "crossarchitecture.h"
+#endif
 
 struct arm64_thread_data
 {
@@ -1550,7 +1553,7 @@ static void usr1_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
     CONTEXT context;
     BOOL preserve_entry = FALSE, resume_native_context = FALSE;
 #if defined(__APPLE__) && defined(__WINE_DARWIN_CUSTOM_X18)
-    ULONG_PTR entry_pc = PC_sig(sigcontext);
+    ULONG_PTR entry_pc = PC_sig(sigcontext), pc_before_wait = entry_pc;
 #endif
 
     extern const ULONG_PTR __wine_syscall_dispatcher_kernel_stack_ptr;
@@ -1620,12 +1623,16 @@ static void usr1_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
     else
     {
         save_context( &context, sigcontext );
+#if defined(__APPLE__) && defined(__WINE_DARWIN_CUSTOM_X18)
+        /* WineForge-Internal: arm64ec/crossarchitecture-resume. */
+        if (crossarch_finish_restore( chpe, &context )) pc_before_wait = context.Pc;
+#endif
         context.ContextFlags |= CONTEXT_EXCEPTION_REPORTING;
         wait_suspend( &context );
 #if defined(__APPLE__) && defined(__WINE_DARWIN_CUSTOM_X18)
-        /* This context came from native ARM64 execution, including macOS callees
-         * outside the dispatcher. Preserve that identity if suspension kept its PC. */
-        resume_native_context = context.Pc == entry_pc;
+        /* Preserve native execution or return the normalized guest state directly
+         * to the translator unless the server has selected a different PC. */
+        resume_native_context = context.Pc == pc_before_wait;
 #endif
         restore_context( data, &context, sigcontext, resume_native_context );
 #if defined(__APPLE__) && defined(__WINE_DARWIN_CUSTOM_X18)
