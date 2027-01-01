@@ -1074,7 +1074,7 @@ static void parse_translator_rc( struct translator_rules *rules, char *text )
 {
     enum translator_scope scope = TRANSLATOR_NONE;
     BOOL specific[TRANSLATOR_PATH + 1] = {0};
-    const char *choice = NULL;
+    const char *choice = NULL, *legacy_choice = NULL;
     enum { ANY_ARCH, THIS_ARCH, OTHER_ARCH } arch = ANY_ARCH;
     char *raw, *comment;
     WCHAR buf[1024], *line, *end, *value;
@@ -1096,14 +1096,16 @@ static void parse_translator_rc( struct translator_rules *rules, char *text )
         }
         if (!line || *line == '[')
         {
-            if (choice && arch != OTHER_ARCH && (arch == THIS_ARCH || !specific[scope]))
+            const char *selected = choice ? choice : legacy_choice;
+
+            if (selected && arch != OTHER_ARCH && (arch == THIS_ARCH || !specific[scope]))
             {
-                rules->choice[scope] = choice;
+                rules->choice[scope] = selected;
                 if (scope != TRANSLATOR_DEFAULT) specific[scope] = arch == THIS_ARCH;
             }
             if (!raw) break;
             scope = TRANSLATOR_NONE;
-            choice = NULL;
+            choice = legacy_choice = NULL;
             arch = ANY_ARCH;
             if (!line || !(end = wcschr( line, ']' )) || end[1]) continue;
             *end = 0;
@@ -1117,10 +1119,15 @@ static void parse_translator_rc( struct translator_rules *rules, char *text )
             value = trim_translator_field( value );
             if (!wcscmp( line, u"BOX64_ARCH" ))
                 arch = !*value ? ANY_ARCH : !wcsicmp( value, u"arm64" ) ? THIS_ARCH : OTHER_ARCH;
+            else if (!wcscmp( line, u"WINE_X64_PROCESS_TRANSLATOR" ))
+            {
+                if (!wcsicmp( value, u"apple" )) choice = "apple";
+                else if (!wcsicmp( value, u"box64" )) choice = "box64ec";
+            }
             else if (!wcscmp( line, u"WINE_X64_APPLE" ))
             {
-                if (!wcsicmp( value, u"yes" )) choice = "apple";
-                else if (!wcsicmp( value, u"no" )) choice = "box64ec";
+                if (!wcsicmp( value, u"yes" )) legacy_choice = "apple";
+                else if (!wcsicmp( value, u"no" )) legacy_choice = "box64ec";
             }
         }
     }
