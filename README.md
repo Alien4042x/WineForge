@@ -1,14 +1,14 @@
 # Hedera
 
 ![Hedera](https://img.shields.io/badge/Hedera-0.7-blue)
-![Wine](https://img.shields.io/badge/Wine-12.0--rc2-8a2be2)
+![Wine](https://img.shields.io/badge/Wine-12.0--rc3-8a2be2)
 ![Platform](https://img.shields.io/badge/platform-macOS-lightgrey)
 ![License](https://img.shields.io/badge/license-LGPL--2.1--or--later-green)
 [![Downloads](https://img.shields.io/github/downloads/Alien4042x/WineForge/total)](https://github.com/Alien4042x/WineForge/releases "Total downloads across all WineForge releases")
 
 Hedera runs Windows games on Apple Silicon Macs. With **Hedera Launcher**, you can keep your games in one library, manage Wine bottles and choose a graphics backend for each game.
 
-This repository contains **Hedera Wine**, the ARM64 engine behind the launcher. It’s based on **Wine 12.0-rc2** and can also run Windows applications directly from [Terminal](#running-a-local-build).
+This repository contains **Hedera Wine**, the ARM64 engine behind the launcher. It’s based on **Wine 12.0-rc3** and can also run Windows applications directly from [Terminal](#running-a-local-build).
 
 A 32-bit launcher can use DXMT while a 64-bit game uses D3DMetal or Mullion in the same bottle. You can switch backends without replacing DLLs in `System32` or `SysWOW64`.
 
@@ -108,7 +108,7 @@ This compiles Wine with ad hoc signing. Running the ARM64 loader on macOS requir
 **Source identity**
 
 ```text
-wine-12.0-rc2 (Hedera 0.7)
+wine-12.0-rc3 (Hedera 0.7)
 ```
 
 Wine uses the x64 translator registered in the bottle unless you set `WINE_X64_TRANSLATOR` to `box64ec` or `apple`. For Apple CrossArchitecture, point `CROSSARCH_RUNTIME_DIR` at the absolute path to the toolkit’s `redist/lib` directory. Choosing D3DMetal alone leaves the CPU translator unchanged.
